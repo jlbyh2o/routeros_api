@@ -156,6 +156,41 @@ defmodule RouterosApi.Response do
   def status_word?("!" <> _), do: true
   def status_word?(_), do: false
 
+  @doc """
+  Identifies the type of a sentence based on its status word.
+
+  Returns:
+  - `:data` for `!re` (reply/data continues)
+  - `:done` for `!done` (success)
+  - `:trap` for `!trap` (error)
+  - `:fatal` for `!fatal` (fatal error)
+  - `:unknown` if no status word found
+
+  ## Examples
+
+      iex> RouterosApi.Response.sentence_type(["!re", "=name=ether1"])
+      :data
+
+      iex> RouterosApi.Response.sentence_type(["!done"])
+      :done
+
+      iex> RouterosApi.Response.sentence_type(["!trap", "=message=error"])
+      :trap
+
+      iex> RouterosApi.Response.sentence_type(["=name=value"])
+      :unknown
+  """
+  @spec sentence_type([String.t()]) :: :data | :done | :trap | :fatal | :unknown
+  def sentence_type(sentence) when is_list(sentence) do
+    cond do
+      Enum.member?(sentence, "!re") -> :data
+      Enum.member?(sentence, "!done") -> :done
+      Enum.member?(sentence, "!trap") -> :trap
+      Enum.member?(sentence, "!fatal") -> :fatal
+      true -> :unknown
+    end
+  end
+
   ## Private Functions
 
   defp extract_status_and_data(sentences) do

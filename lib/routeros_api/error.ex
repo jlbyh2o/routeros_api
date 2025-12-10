@@ -10,10 +10,19 @@ defmodule RouterosApi.Error do
   - `:closed` - Connection closed
   - `:auth_failed` - Authentication failed
   - `:connection_failed` - Failed to establish connection
+  - `:stream_cancelled` - Stream was cancelled
+  - `:stream_error` - Error during stream processing
   """
 
   @type error_type ::
-          :trap | :fatal | :timeout | :closed | :auth_failed | :connection_failed
+          :trap
+          | :fatal
+          | :timeout
+          | :closed
+          | :auth_failed
+          | :connection_failed
+          | :stream_cancelled
+          | :stream_error
 
   @type t :: %__MODULE__{
           type: error_type(),

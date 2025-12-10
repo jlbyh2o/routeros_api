@@ -14,12 +14,13 @@ Elixir client for MikroTik RouterOS binary API. Supports both plain TCP (port 87
 - ✅ RouterOS 6.x authentication (MD5 challenge-response fallback)
 - ✅ Response parsing to Elixir maps with type coercion
 - ✅ Synchronous command execution
+- ✅ **Streaming API for live monitoring** (e.g., `/interface/monitor-traffic`)
 - ✅ Query filters support
 - ✅ Connection pooling with NimblePool
 - ✅ Telemetry integration for monitoring
 - ✅ Helper functions for common operations
 - ✅ Type-safe with Dialyzer
-- ✅ Comprehensive test coverage (109 tests)
+- ✅ Comprehensive test coverage
 
 ## Installation
 
@@ -28,7 +29,7 @@ Add `routeros_api` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:routeros_api, "~> 0.2.0"}
+    {:routeros_api, "~> 0.3.0"}
   ]
 end
 ```
@@ -295,6 +296,88 @@ alias RouterosApi.Helpers
 ```
 
 All helpers work with both direct connections and connection pools.
+
+## Streaming API (Live Monitoring)
+
+For commands that produce continuous output (like `/interface/monitor-traffic`), use the streaming API:
+
+```elixir
+# Start a dedicated streaming connection
+{:ok, stream_conn} = RouterosApi.Stream.connect(%{
+  host: "192.168.88.1",
+  username: "admin",
+  password: "password"
+})
+
+# Create a stream for interface traffic monitoring
+{:ok, stream} = RouterosApi.Stream.monitor(stream_conn, [
+  "/interface/monitor-traffic",
+  "=interface=ether1"
+])
+
+# Consume the stream - each item is a data map
+stream
+|> Stream.take(10)  # Take 10 samples
+|> Enum.each(fn data ->
+  rx = data["rx-bits-per-second"]
+  tx = data["tx-bits-per-second"]
+  IO.puts("RX: #{rx} bps, TX: #{tx} bps")
+end)
+
+# Disconnect when done
+RouterosApi.Stream.disconnect(stream_conn)
+```
+
+### Time-Limited Monitoring
+
+RouterOS supports duration-limited monitoring:
+
+```elixir
+{:ok, stream} = RouterosApi.Stream.monitor(stream_conn, [
+  "/interface/monitor-traffic",
+  "=interface=ether1",
+  "=duration=30s"  # Router stops after 30 seconds
+])
+
+# Collect all samples
+samples = Enum.to_list(stream)
+```
+
+### Stream Transformations
+
+Streams work with all standard Elixir `Stream` functions:
+
+```elixir
+{:ok, stream} = RouterosApi.Stream.monitor(stream_conn, [
+  "/interface/monitor-traffic",
+  "=interface=ether1"
+])
+
+# Calculate 5-sample moving average
+stream
+|> Stream.chunk_every(5)
+|> Stream.map(fn samples ->
+  avg = samples
+    |> Enum.map(&String.to_integer(&1["rx-bits-per-second"]))
+    |> Enum.sum()
+    |> div(5)
+  %{average_rx_bps: avg}
+end)
+|> Stream.take(10)
+|> Enum.each(&IO.inspect/1)
+```
+
+### Streaming Limitations
+
+- **Not compatible with connection pools** - Streams require dedicated connections
+- **One stream per connection** - Use sequential streams or multiple connections
+- **No automatic reconnection** - Connection loss terminates the stream
+
+### Stream Telemetry Events
+
+- `[:routeros_api, :stream, :connect, :start|:stop|:exception]` - Connection lifecycle
+- `[:routeros_api, :stream, :start]` - Stream started
+- `[:routeros_api, :stream, :stop]` - Stream completed/cancelled
 
 ## Authentication
 

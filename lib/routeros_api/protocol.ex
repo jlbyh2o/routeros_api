@@ -161,14 +161,15 @@ defmodule RouterosApi.Protocol do
     end
   end
 
-  # Helper to send data (handles both :gen_tcp and :ssl)
-  # SSL sockets are tuples starting with :sslsocket
-  defp socket_send({:sslsocket, _, _, _, _, _, _, _} = socket, data) do
+  @doc """
+  Sends data to a socket (handles both TCP and SSL).
+  """
+  @spec socket_send(:gen_tcp.socket() | :ssl.sslsocket(), iodata()) :: :ok | {:error, term()}
+  def socket_send({:sslsocket, _, _, _, _, _, _, _} = socket, data) do
     :ssl.send(socket, data)
   end
 
-  # TCP sockets are ports
-  defp socket_send(socket, data) when is_port(socket) do
+  def socket_send(socket, data) when is_port(socket) do
     :gen_tcp.send(socket, data)
   end
 
@@ -246,14 +247,47 @@ defmodule RouterosApi.Protocol do
     end
   end
 
-  # Helper to receive data (handles both :gen_tcp and :ssl)
-  # SSL sockets are tuples starting with :sslsocket
-  defp recv({:sslsocket, _, _, _, _, _, _, _} = socket, len) do
+  @doc """
+  Receives data from a socket (handles both TCP and SSL).
+  """
+  @spec socket_recv(:gen_tcp.socket() | :ssl.sslsocket(), non_neg_integer()) ::
+          {:ok, binary()} | {:error, term()}
+  def socket_recv({:sslsocket, _, _, _, _, _, _, _} = socket, len) do
     :ssl.recv(socket, len)
   end
 
-  # TCP sockets are ports
-  defp recv(socket, len) when is_port(socket) do
+  def socket_recv(socket, len) when is_port(socket) do
     :gen_tcp.recv(socket, len)
+  end
+
+  # Keep private aliases for internal use
+  defp recv(socket, len), do: socket_recv(socket, len)
+
+  @doc """
+  Sets socket to active-once mode for async message delivery.
+
+  In this mode, the socket will send a single `{:tcp, socket, data}` or
+  `{:ssl, socket, data}` message to the owning process, then return to
+  passive mode. Call this again after handling each message.
+  """
+  @spec set_active_once(:gen_tcp.socket() | :ssl.sslsocket()) :: :ok | {:error, term()}
+  def set_active_once({:sslsocket, _, _, _, _, _, _, _} = socket) do
+    :ssl.setopts(socket, [{:active, :once}])
+  end
+
+  def set_active_once(socket) when is_port(socket) do
+    :inet.setopts(socket, [{:active, :once}])
+  end
+
+  @doc """
+  Closes a socket (handles both TCP and SSL).
+  """
+  @spec close_socket(:gen_tcp.socket() | :ssl.sslsocket()) :: :ok | {:error, term()}
+  def close_socket({:sslsocket, _, _, _, _, _, _, _} = socket) do
+    :ssl.close(socket)
+  end
+
+  def close_socket(socket) when is_port(socket) do
+    :gen_tcp.close(socket)
   end
 end

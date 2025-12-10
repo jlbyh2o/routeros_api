@@ -7,23 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **Dialyzer Integration**
-  - Type checking with dialyxir
-  - PLT caching for faster checks
-  - All type warnings resolved
+## [0.3.0] - 2025-12-09
 
-- **Code Quality Tools**
-  - Credo for code quality checks
-  - GitHub Actions CI/CD workflow
-  - Test matrix for Elixir 1.14-1.18 and OTP 25-28
-  - Automated Dialyzer and Credo checks
-  - Format checking in CI
+### Added
+- **Streaming API for Live Monitoring**
+  - `RouterosApi.Stream` module for consuming continuous data streams
+  - `RouterosApi.StreamConnection` GenServer for async socket handling
+  - Support for commands like `/interface/monitor-traffic`
+  - Elixir Stream integration via `Stream.resource/3`
+  - Automatic cleanup on stream halt
+  - Tag-based command identification for cancellation
+
+- **Protocol Extensions**
+  - `RouterosApi.Protocol.Streaming` module for streaming support
+  - Partial buffer parsing for async data reception
+  - `set_active_once/1` for socket mode switching
+  - `close_socket/1` helper function
+
+- **Stream Telemetry Events**
+  - `[:routeros_api, :stream, :connect, :start|:stop|:exception]`
+  - `[:routeros_api, :stream, :start]`
+  - `[:routeros_api, :stream, :stop]` with duration and data count
+
+- **New Error Types**
+  - `:stream_cancelled` - Stream was cancelled
+  - `:stream_error` - Error during stream processing
+
+- **Response Module Enhancement**
+  - `sentence_type/1` helper function
 
 ### Changed
-- Renamed `is_status_word?/1` to `status_word?/1` (better predicate naming)
-- Fixed alias ordering in Connection module
-- Improved type specifications
+- Made `Protocol.socket_send/2` and `Protocol.socket_recv/2` public
+- Updated documentation with streaming examples
+- **Fixed**: Stream messages now sent to consuming process, not the process that called `monitor/3`
+  - Streams can now be safely passed between processes or consumed in Tasks
+  - The stream command is deferred until the stream is first consumed
 
 ## [0.2.0] - 2025-01-16
 
@@ -99,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Boolean type coercion
 - Comprehensive documentation
 
+[0.3.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jlbyh2o/routeros_api/releases/tag/v0.1.0
 
