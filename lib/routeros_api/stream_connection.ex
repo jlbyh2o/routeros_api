@@ -62,6 +62,7 @@ defmodule RouterosApi.StreamConnection do
     :cancel_from,
     :cancel_timer,
     :start_time,
+    coerce: true,
     buffer: <<>>,
     status: :idle,
     data_count: 0
@@ -77,6 +78,7 @@ defmodule RouterosApi.StreamConnection do
           cancel_from: GenServer.from() | nil,
           cancel_timer: reference() | nil,
           start_time: integer() | nil,
+          coerce: boolean(),
           buffer: binary(),
           status: :idle | :streaming | :cancelling,
           data_count: non_neg_integer()
@@ -124,6 +126,10 @@ defmodule RouterosApi.StreamConnection do
   - `{:stream_error, ref, error}` - Stream error
 
   Returns `{:ok, reference}` or `{:error, reason}`.
+
+  ## Options
+
+  - `:coerce` - Overrides the configured `:coerce` for this stream
   """
   @spec start_stream(GenServer.server(), [String.t()], keyword()) ::
           {:ok, reference()} | {:error, term()}
@@ -165,7 +171,7 @@ defmodule RouterosApi.StreamConnection do
     {:reply, :ok, %{state | socket: socket}}
   end
 
-  def handle_call({:start_stream, words, _opts, owner}, _from, %{status: :idle} = state) do
+  def handle_call({:start_stream, words, opts, owner}, _from, %{status: :idle} = state) do
     tag = Streaming.generate_tag()
     ref = make_ref()
 
@@ -187,6 +193,7 @@ defmodule RouterosApi.StreamConnection do
             tag: tag,
             status: :streaming,
             data_count: 0,
+            coerce: Keyword.get(opts, :coerce, state.config.coerce),
             start_time: System.monotonic_time()
         }
 
@@ -315,7 +322,11 @@ defmodule RouterosApi.StreamConnection do
   end
 
   defp handle_stream_sentence(:re, words, %{status: :streaming} = state) do
-    send(state.owner, {:stream_data, state.stream_ref, Response.parse_sentence(words)})
+    send(
+      state.owner,
+      {:stream_data, state.stream_ref, Response.parse_sentence(words, coerce: state.coerce)}
+    )
+
     %{state | data_count: state.data_count + 1}
   end
 

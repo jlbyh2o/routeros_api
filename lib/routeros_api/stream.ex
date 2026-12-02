@@ -72,7 +72,8 @@ defmodule RouterosApi.Stream do
   alias RouterosApi.{Error, StreamConnection}
 
   @type stream_opts :: [
-          timeout: timeout()
+          timeout: timeout(),
+          coerce: boolean()
         ]
 
   @doc """
@@ -91,6 +92,7 @@ defmodule RouterosApi.Stream do
   - `:ssl` - Use TLS connection (optional)
   - `:ssl_opts` - SSL options (optional)
   - `:timeout` - Connection timeout in ms (default: 5000)
+  - `:coerce` - Convert known boolean properties to booleans (default: `true`)
 
   ## Example
 
@@ -119,6 +121,7 @@ defmodule RouterosApi.Stream do
   - `opts` - Options:
     - `:timeout` - Raise a `:timeout` error if no data arrives for this many
       milliseconds (default: `:infinity`)
+    - `:coerce` - Overrides the connection's `:coerce` setting
 
   ## Returns
 

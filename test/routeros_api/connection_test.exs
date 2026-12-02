@@ -57,6 +57,28 @@ defmodule RouterosApi.ConnectionTest do
   end
 
   describe "commands" do
+    test "coerce: false returns raw strings, per connection and per call" do
+      port =
+        FakeRouter.start(fn socket, _n ->
+          FakeRouter.accept_login(socket)
+
+          for _ <- 1..3 do
+            {:ok, _} = FakeRouter.read(socket)
+            FakeRouter.reply(socket, [["!re", "=disabled=true", "=comment=no"], ["!done"]])
+          end
+        end)
+
+      {:ok, conn} = RouterosApi.connect(FakeRouter.config(port, %{coerce: false}))
+
+      assert {:ok, [%{"disabled" => "true", "comment" => "no"}]} =
+               RouterosApi.command(conn, ["/x"])
+
+      assert {:ok, [%{"disabled" => true, "comment" => "no"}]} =
+               RouterosApi.command(conn, ["/x"], coerce: true)
+
+      assert {:ok, [%{"disabled" => "true"}]} = RouterosApi.command(conn, ["/x"])
+    end
+
     test "consume the whole reply after a trap so the next command is not desynced" do
       port =
         FakeRouter.start(fn socket, n ->

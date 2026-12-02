@@ -113,18 +113,56 @@ defmodule RouterosApi.ResponseTest do
     end
   end
 
-  describe "coerce_value/1" do
-    test "coerces boolean strings" do
-      assert Response.coerce_value("true") == true
-      assert Response.coerce_value("false") == false
-      assert Response.coerce_value("yes") == true
-      assert Response.coerce_value("no") == false
+  describe "coerce_value/2" do
+    test "coerces boolean strings of boolean properties" do
+      assert Response.coerce_value("disabled", "true") == true
+      assert Response.coerce_value("disabled", "false") == false
+      assert Response.coerce_value("running", "yes") == true
+      assert Response.coerce_value("running", "no") == false
+      assert Response.coerce_value("hide-ssid", "yes") == true
+      assert Response.coerce_value("security.ft", "no") == false
     end
 
-    test "keeps other strings as-is" do
-      assert Response.coerce_value("hello") == "hello"
-      assert Response.coerce_value("123") == "123"
-      assert Response.coerce_value("") == ""
+    test "keeps other values of boolean properties as-is" do
+      assert Response.coerce_value("disabled", "hello") == "hello"
+      assert Response.coerce_value("disabled", "") == ""
+    end
+
+    test "never coerces other properties" do
+      for key <- ~w(name comment source data enabled add-default-route use-peer-dns ppk
+                     advertise-dns check-certificate),
+          value <- ~w(true false yes no) do
+        assert Response.coerce_value(key, value) == value
+      end
+    end
+  end
+
+  describe "boolean coercion (issue #2)" do
+    test "free-text properties holding yes/no/true/false stay strings" do
+      sentences = [
+        ["!re", "=.id=*1", "=list=t", "=address=192.0.2.10", "=comment=no", "=disabled=false"],
+        ["!re", "=.id=*2", "=list=t", "=address=192.0.2.11", "=comment=true", "=disabled=no"],
+        ["!re", "=.id=*3", "=name=yes", "=comment=false", "=dynamic=true"],
+        ["!done"]
+      ]
+
+      assert {:ok, [a, b, c]} = Response.parse(sentences)
+      assert %{"comment" => "no", "disabled" => false} = a
+      assert %{"comment" => "true", "disabled" => false} = b
+      assert %{"name" => "yes", "comment" => "false", "dynamic" => true} = c
+    end
+
+    test "enum properties are never partly coerced" do
+      assert %{"enabled" => "yes", "add-default-route" => "no"} =
+               Response.parse_sentence(["=enabled=yes", "=add-default-route=no"])
+    end
+
+    test "coerce: false returns every value as a string" do
+      assert {:ok, [%{"disabled" => "true", "running" => "no", "comment" => "no"}]} =
+               Response.parse(
+                 [["!re", "=disabled=true", "=running=no", "=comment=no"], ["!done"]],
+                 coerce: false
+               )
     end
   end
 

@@ -283,6 +283,51 @@ defmodule RouterosApi.IntegrationTest do
         IO.puts("✓ 'running' field is boolean: #{first_interface["running"]}")
       end
     end
+
+    test "free-text properties holding yes/no/true/false stay strings", %{
+      conn: conn,
+      config: config
+    } do
+      list = "routeros-api-coerce-test"
+      comments = %{"192.0.2.10" => "no", "192.0.2.11" => "true"}
+
+      on_exit(fn ->
+        {:ok, cleanup} = RouterosApi.connect(config)
+
+        {:ok, rows} =
+          RouterosApi.command(cleanup, ["/ip/firewall/address-list/print", "?list=#{list}"])
+
+        Enum.each(
+          rows,
+          &RouterosApi.command(cleanup, ["/ip/firewall/address-list/remove", "=.id=#{&1[".id"]}"])
+        )
+
+        RouterosApi.disconnect(cleanup)
+      end)
+
+      for {address, comment} <- comments do
+        {:ok, _} =
+          RouterosApi.command(conn, [
+            "/ip/firewall/address-list/add",
+            "=list=#{list}",
+            "=address=#{address}",
+            "=comment=#{comment}"
+          ])
+      end
+
+      {:ok, rows} =
+        RouterosApi.command(conn, ["/ip/firewall/address-list/print", "?list=#{list}"])
+
+      assert Map.new(rows, &{&1["address"], &1["comment"]}) == comments
+      assert Enum.all?(rows, &is_boolean(&1["disabled"]))
+
+      {:ok, raw} =
+        RouterosApi.command(conn, ["/ip/firewall/address-list/print", "?list=#{list}"],
+          coerce: false
+        )
+
+      assert Enum.all?(raw, &(&1["disabled"] in ["true", "false"]))
+    end
   end
 
   describe "Multiple Commands Test" do

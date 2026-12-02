@@ -20,6 +20,7 @@ defmodule RouterosApi.Connection do
   - `:ssl_opts` - SSL options (optional, e.g., `[verify: :verify_peer]`)
   - `:timeout` - Connect and login timeout in milliseconds (default: 5000)
   - `:command_timeout` - Command timeout in milliseconds (default: 30000)
+  - `:coerce` - Convert known boolean properties to booleans (default: `true`)
 
   ## Connection loss
 
@@ -113,6 +114,7 @@ defmodule RouterosApi.Connection do
   ## Options
 
   - `:timeout` - Overrides the configured `:command_timeout` for this call
+  - `:coerce` - Overrides the configured `:coerce` for this call
 
   ## Examples
 
@@ -123,7 +125,7 @@ defmodule RouterosApi.Connection do
   def command(server, words, opts \\ []) when is_list(words) do
     # The server enforces its own connect and command deadlines and always
     # replies, so the call itself does not time out.
-    GenServer.call(server, {:command, words, Keyword.get(opts, :timeout)}, :infinity)
+    GenServer.call(server, {:command, words, Keyword.take(opts, [:timeout, :coerce])}, :infinity)
   catch
     :exit, {reason, {GenServer, :call, _}} when reason in [:noproc, :normal, :shutdown] ->
       {:error, Error.new(:closed, "Connection process is not running", %{reason: reason})}
@@ -167,8 +169,9 @@ defmodule RouterosApi.Connection do
     {:reply, :ok, %{state | socket: socket}}
   end
 
-  def handle_call({:command, words, timeout}, _from, state) do
-    timeout = timeout || state.config.command_timeout
+  def handle_call({:command, words, opts}, _from, state) do
+    timeout = Keyword.get(opts, :timeout) || state.config.command_timeout
+    coerce = Keyword.get(opts, :coerce, state.config.coerce)
     start_time = System.monotonic_time()
 
     metadata = %{
@@ -183,7 +186,7 @@ defmodule RouterosApi.Connection do
       metadata
     )
 
-    {result, state} = run_command(words, timeout, state)
+    {result, state} = run_command(words, timeout, coerce, state)
     duration = System.monotonic_time() - start_time
 
     case result do
@@ -213,9 +216,9 @@ defmodule RouterosApi.Connection do
 
   ## Private Functions
 
-  defp run_command(words, timeout, state) do
+  defp run_command(words, timeout, coerce, state) do
     case ensure_connected(state) do
-      {:ok, state} -> after_execute(execute(state.socket, words, timeout), state)
+      {:ok, state} -> after_execute(execute(state.socket, words, timeout, coerce), state)
       {:error, error, state} -> {{:error, error}, state}
     end
   end
@@ -244,10 +247,10 @@ defmodule RouterosApi.Connection do
     end
   end
 
-  defp execute(socket, words, timeout) do
+  defp execute(socket, words, timeout, coerce) do
     with :ok <- Protocol.write_sentence(socket, words),
          {:ok, sentences} <- Protocol.read_block(socket, timeout) do
-      Response.parse(sentences)
+      Response.parse(sentences, coerce: coerce)
     end
   end
 

@@ -17,6 +17,10 @@ defmodule RouterosApi.Config do
     including the TLS handshake and login (default: 5000)
   - `:command_timeout` - Maximum time in milliseconds to wait for a command
     to complete, or `:infinity` (default: 30000). Can be overridden per call.
+  - `:coerce` - Convert known boolean properties such as `disabled` and
+    `running` to booleans (default: `true`). With `false`, every value is
+    returned as the string RouterOS sent. Can be overridden per call. See
+    `RouterosApi.Response`.
 
   The password is excluded from `inspect/2` output so it does not end up in
   logs or crash reports.
@@ -37,7 +41,8 @@ defmodule RouterosApi.Config do
     :ssl,
     ssl_opts: [],
     timeout: @default_timeout,
-    command_timeout: @default_command_timeout
+    command_timeout: @default_command_timeout,
+    coerce: true
   ]
 
   @type t :: %__MODULE__{
@@ -48,7 +53,8 @@ defmodule RouterosApi.Config do
           ssl: boolean(),
           ssl_opts: [:ssl.tls_client_option()],
           timeout: timeout(),
-          command_timeout: timeout()
+          command_timeout: timeout(),
+          coerce: boolean()
         }
 
   @doc """
@@ -71,7 +77,8 @@ defmodule RouterosApi.Config do
       ssl: ssl,
       ssl_opts: Map.get(config, :ssl_opts, []),
       timeout: Map.get(config, :timeout, @default_timeout),
-      command_timeout: Map.get(config, :command_timeout, @default_command_timeout)
+      command_timeout: Map.get(config, :command_timeout, @default_command_timeout),
+      coerce: Map.get(config, :coerce, true)
     }
   end
 

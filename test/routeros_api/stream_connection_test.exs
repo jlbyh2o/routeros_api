@@ -101,6 +101,35 @@ defmodule RouterosApi.StreamConnectionTest do
            end)
   end
 
+  test "stream data honors the :coerce option" do
+    port =
+      FakeRouter.start(fn socket, _ ->
+        FakeRouter.accept_login(socket)
+
+        for _ <- 1..2 do
+          {:ok, {_, words}} = FakeRouter.read(socket)
+          tag = find_tag(words)
+
+          FakeRouter.reply(socket, [
+            ["!re", ".tag=#{tag}", "=running=yes"],
+            ["!done", ".tag=#{tag}"]
+          ])
+        end
+
+        Process.sleep(:infinity)
+      end)
+
+    {:ok, conn} = StreamConnection.start_link(FakeRouter.config(port))
+
+    {:ok, ref} = StreamConnection.start_stream(conn, ["/x"])
+    assert_receive {:stream_data, ^ref, %{"running" => true}}
+    assert_receive {:stream_done, ^ref}
+
+    {:ok, ref} = StreamConnection.start_stream(conn, ["/x"], coerce: false)
+    assert_receive {:stream_data, ^ref, %{"running" => "yes"}}
+    assert_receive {:stream_done, ^ref}
+  end
+
   test "Stream raises a :timeout error when no data arrives in time" do
     port =
       FakeRouter.start(fn socket, _ ->
