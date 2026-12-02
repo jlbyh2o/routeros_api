@@ -42,6 +42,9 @@ defmodule RouterosApi do
   - `:timeout` - Connect and login timeout in milliseconds (optional, default: 5000)
   - `:command_timeout` - Command timeout in milliseconds or `:infinity`
     (optional, default: 30000)
+  - `:coerce` - Convert known boolean properties such as `disabled` and
+    `running` to booleans (optional, default: `true`). Free-text properties
+    such as `name` and `comment` are never converted. See `RouterosApi.Response`.
 
   ## Examples
 
@@ -94,7 +97,8 @@ defmodule RouterosApi do
           optional(:ssl) => boolean(),
           optional(:ssl_opts) => keyword(),
           optional(:timeout) => timeout(),
-          optional(:command_timeout) => timeout()
+          optional(:command_timeout) => timeout(),
+          optional(:coerce) => boolean()
         }
 
   @doc """
@@ -203,6 +207,8 @@ defmodule RouterosApi do
 
   - `:timeout` - Command timeout in milliseconds, overriding the
     configured `:command_timeout`
+  - `:coerce` - Convert known boolean properties to booleans, overriding
+    the configured `:coerce`. With `false`, values are returned as strings.
   - `:pool_timeout` - For pools, how long to wait for a free connection
     (default: 5000)
 

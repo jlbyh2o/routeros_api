@@ -35,6 +35,8 @@ defmodule RouterosApi.Pool do
   - `:ssl_opts` - SSL options (optional)
   - `:timeout` - Connect and login timeout (optional, default: 5000)
   - `:command_timeout` - Command timeout (optional, default: 30000)
+  - `:coerce` - Convert known boolean properties to booleans (optional,
+    default: `true`)
 
   ## Behavior
 
@@ -99,6 +101,7 @@ defmodule RouterosApi.Pool do
   ## Options
 
   - `:timeout` - Command timeout, overriding the configured `:command_timeout`
+  - `:coerce` - Overrides the configured `:coerce` for this call
   - `:pool_timeout` - How long to wait for a free connection (default: 5000)
 
   Returns `{:error, %RouterosApi.Error{type: :timeout}}` if no connection

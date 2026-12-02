@@ -12,7 +12,7 @@ Elixir client for MikroTik RouterOS binary API. Supports both plain TCP (port 87
 - ✅ TLS/SSL connections (port 8729) with self-signed certificate support
 - ✅ RouterOS 7.x authentication (plain text)
 - ✅ RouterOS 6.x authentication (MD5 challenge-response fallback)
-- ✅ Response parsing to Elixir maps with type coercion
+- ✅ Response parsing to Elixir maps, with boolean properties converted to booleans
 - ✅ Synchronous command execution
 - ✅ **Streaming API for live monitoring** (e.g., `/interface/monitor-traffic`)
 - ✅ Query filters support
@@ -29,7 +29,7 @@ Add `routeros_api` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:routeros_api, "~> 0.4.0"}
+    {:routeros_api, "~> 0.5.0"}
   ]
 end
 ```
@@ -183,6 +183,29 @@ When a command times out or the connection drops, the command returns an error
 and the next command reconnects. Commands are never retried automatically,
 because a command that timed out may still have run on the router.
 
+### Boolean Values
+
+RouterOS sends every value as a string. Known boolean properties (`disabled`,
+`dynamic`, `running`, `invalid`, `default`, ...) are converted to `true` or
+`false`. All other properties come back exactly as the router sent them, so a
+comment of `"no"` stays `"no"`:
+
+```elixir
+{:ok, [rule]} = RouterosApi.command(conn, ["/ip/firewall/address-list/print", "?comment=no"])
+rule["disabled"]  # => false
+rule["comment"]   # => "no"
+```
+
+A boolean property that is not on the list (see
+`RouterosApi.Response.boolean_property?/1`) comes back as a string. Pass
+`coerce: false` to a connection, pool, stream, or single command to get every
+value as a raw string:
+
+```elixir
+{:ok, rows} = RouterosApi.command(conn, ["/interface/print"], coerce: false)
+hd(rows)["disabled"]  # => "false"
+```
+
 ## Configuration
 
 ### Connection Options
@@ -197,6 +220,7 @@ All connection options:
   password: "password",        # Required: RouterOS password
   timeout: 5000,               # Optional: Connect + login timeout in ms (default: 5000)
   command_timeout: 30_000,     # Optional: Command timeout in ms or :infinity (default: 30000)
+  coerce: true,                # Optional: Convert boolean properties to booleans (default: true)
   ssl: false,                  # Optional: Force TLS (auto-detected from port)
   ssl_opts: []                 # Optional: SSL options (e.g., verify: :verify_none)
 })

@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
+### Fixed
+- **Free-text values were turned into booleans** ([#2](https://github.com/jlbyh2o/routeros_api/issues/2)).
+  Every value of `"yes"`, `"no"`, `"true"`, or `"false"` was converted to a
+  boolean, including in `name`, `comment`, script `source`, and other text
+  properties. A comment of `"no"` came back as `false`, which lost the original
+  text and crashed callers that treat the field as a string. Only the 445 known
+  boolean properties are now converted. The list was built from the output of
+  RouterOS 6.42 and 7.25 routers and from the RouterOS 7.25.2 `/console/inspect`
+  schema. Properties that are enums in some menus (`enabled`,
+  `add-default-route`, `use-peer-dns`, `ppk`, `rp-filter`, ...) are left as
+  strings, so a property never mixes booleans and strings.
+
+### Added
+- `:coerce` option (default `true`) for connections, pools, and streams, and
+  per call for `command/3` and `RouterosApi.Stream.monitor/3`. With `coerce: false`, every
+  value is returned as the string RouterOS sent.
+- `RouterosApi.Response.boolean_property?/1` reports whether a property is
+  converted.
+
+### Changed
+- Properties that are not on the boolean list now stay strings. Code that
+  relied on a boolean for such a property must compare against the string, or
+  call `RouterosApi.Response.coerce_value/2` itself.
+- `RouterosApi.Response.coerce_value/2`, which takes the property name,
+  replaces `coerce_value/1` (removed). `parse/2`, `parse_sentence/2`, and
+  `parse_attribute/2` accept the `:coerce` option.
+
 ## [0.4.0] - 2026-12-01
 
 This release fixes several bugs that affect long-running production use.
@@ -184,7 +213,8 @@ Upgrading is strongly recommended.
 - Boolean type coercion
 - Comprehensive documentation
 
-[Unreleased]: https://github.com/jlbyh2o/routeros_api/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/jlbyh2o/routeros_api/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.1.0...v0.2.0
