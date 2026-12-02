@@ -11,14 +11,14 @@ defmodule RouterosApi.ProtocolTest do
       assert Protocol.encode_length(127) == <<127>>
     end
 
-    test "encodes 2-byte length (128 to 16383)" do
+    test "encodes 2-byte length (128 to 16_383)" do
       assert Protocol.encode_length(128) == <<0x80, 128>>
       assert Protocol.encode_length(200) == <<0x80, 200>>
-      assert Protocol.encode_length(16383) == <<0xBF, 0xFF>>
+      assert Protocol.encode_length(16_383) == <<0xBF, 0xFF>>
     end
 
-    test "encodes 3-byte length (16384 to 2097151)" do
-      assert Protocol.encode_length(16384) == <<0xC0, 0x40, 0x00>>
+    test "encodes 3-byte length (16_384 to 2097151)" do
+      assert Protocol.encode_length(16_384) == <<0xC0, 0x40, 0x00>>
       assert Protocol.encode_length(100_000) == <<0xC1, 0x86, 0xA0>>
       assert Protocol.encode_length(2_097_151) == <<0xDF, 0xFF, 0xFF>>
     end
@@ -39,14 +39,14 @@ defmodule RouterosApi.ProtocolTest do
     end
 
     test "2-byte lengths" do
-      for len <- [128, 200, 1000, 16383] do
+      for len <- [128, 200, 1000, 16_383] do
         encoded = Protocol.encode_length(len)
         assert byte_size(encoded) == 2
       end
     end
 
     test "3-byte lengths" do
-      for len <- [16384, 50_000, 100_000, 2_097_151] do
+      for len <- [16_384, 50_000, 100_000, 2_097_151] do
         encoded = Protocol.encode_length(len)
         assert byte_size(encoded) == 3
       end

@@ -9,7 +9,8 @@ defmodule RouterosApi.Response do
   RouterOS responses consist of sentences with status words:
   - `!done` - Successful completion
   - `!trap` - Error from RouterOS
-  - `!fatal` - Fatal error
+  - `!fatal` - Fatal error (the router closes the connection)
+  - `!empty` - No results (RouterOS 7.18+)
 
   Data attributes are in the format `=key=value`.
 
@@ -39,25 +40,19 @@ defmodule RouterosApi.Response do
   """
   @spec parse([[String.t()]]) :: {:ok, [map()]} | {:error, Error.t()}
   def parse(sentences) when is_list(sentences) do
-    # Find the status sentence (last one with !done, !trap, or !fatal)
-    {status, data_sentences} = extract_status_and_data(sentences)
+    cond do
+      fatal = Enum.find(sentences, &("!fatal" in &1)) ->
+        {:error, sentence_error(fatal, :fatal)}
 
-    case status do
-      :done ->
-        data = Enum.map(data_sentences, &parse_sentence/1)
-        {:ok, data}
+      trap = Enum.find(sentences, &("!trap" in &1)) ->
+        {:error, sentence_error(trap, :trap)}
 
-      :trap ->
-        error = extract_error(sentences, :trap)
-        {:error, error}
+      true ->
+        data =
+          sentences
+          |> Enum.filter(&data_sentence?/1)
+          |> Enum.map(&parse_sentence/1)
 
-      :fatal ->
-        error = extract_error(sentences, :fatal)
-        {:error, error}
-
-      nil ->
-        # No status found, treat as data
-        data = Enum.map(sentences, &parse_sentence/1)
         {:ok, data}
     end
   end
@@ -193,52 +188,35 @@ defmodule RouterosApi.Response do
 
   ## Private Functions
 
-  defp extract_status_and_data(sentences) do
-    # Find the last sentence with a status word
-    status_sentence =
-      sentences
-      |> Enum.reverse()
-      |> Enum.find(fn sentence ->
-        Enum.any?(sentence, &status_word?/1)
-      end)
-
-    status = if status_sentence, do: detect_status(status_sentence), else: nil
-
-    # Data sentences are all sentences except pure status sentences
-    data_sentences =
-      Enum.reject(sentences, fn sentence ->
-        # Reject if it's ONLY status words (no data attributes)
-        has_status = Enum.any?(sentence, &status_word?/1)
-        has_data = Enum.any?(sentence, &String.starts_with?(&1, "="))
-        has_status and not has_data
-      end)
-
-    {status, data_sentences}
+  # Sentences with attributes are data. Bare status sentences such as
+  # `["!done"]` or `["!empty"]` (RouterOS 7.18+) carry no data.
+  defp data_sentence?(sentence) do
+    Enum.any?(sentence, &String.starts_with?(&1, "=")) or
+      not Enum.any?(sentence, &status_word?/1)
   end
 
-  defp detect_status(sentence) do
-    cond do
-      Enum.member?(sentence, "!done") -> :done
-      Enum.member?(sentence, "!trap") -> :trap
-      Enum.member?(sentence, "!fatal") -> :fatal
-      # !re means reply/data, not a status
-      Enum.member?(sentence, "!re") -> false
-      true -> nil
-    end
-  end
-
-  defp extract_error(sentences, type) do
-    # Find error message in sentences
+  # `!trap` carries `=message=` (and optionally `=category=`); `!fatal`
+  # carries the reason as a bare word, e.g. `["!fatal", "not logged in"]`.
+  defp sentence_error(sentence, type) do
     message =
-      sentences
-      |> Enum.flat_map(& &1)
-      |> Enum.find_value(fn word ->
-        case parse_attribute(word) do
-          {"message", msg} -> msg
-          _ -> nil
-        end
-      end) || "Unknown error"
+      raw_attribute(sentence, "message") ||
+        Enum.find(sentence, "Unknown error", &(not String.starts_with?(&1, ["!", "=", "."])))
 
-    Error.new(type, message)
+    details =
+      case raw_attribute(sentence, "category") do
+        nil -> %{}
+        category -> %{category: category}
+      end
+
+    Error.new(type, message, details)
+  end
+
+  defp raw_attribute(sentence, key) do
+    prefix = "=" <> key <> "="
+
+    Enum.find_value(sentence, fn word ->
+      if String.starts_with?(word, prefix),
+        do: binary_part(word, byte_size(prefix), byte_size(word) - byte_size(prefix))
+    end)
   end
 end

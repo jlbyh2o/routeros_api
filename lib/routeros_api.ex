@@ -9,9 +9,10 @@ defmodule RouterosApi do
 
   - Plain TCP connections (port 8728)
   - TLS/SSL connections (port 8729)
-  - MD5 challenge-response authentication
+  - RouterOS 6.43+ login and the older MD5 challenge-response login
   - Response parsing to Elixir maps
-  - Synchronous command execution
+  - Synchronous command execution with timeouts
+  - Automatic reconnection after the connection is lost
 
   ## Quick Start
 
@@ -38,7 +39,9 @@ defmodule RouterosApi do
   - `:password` - RouterOS password (required)
   - `:ssl` - Boolean, use TLS connection (optional, auto-detected from port)
   - `:ssl_opts` - SSL options (optional, e.g., `[verify: :verify_peer]`)
-  - `:timeout` - Connection timeout in milliseconds (optional, default: 5000)
+  - `:timeout` - Connect and login timeout in milliseconds (optional, default: 5000)
+  - `:command_timeout` - Command timeout in milliseconds or `:infinity`
+    (optional, default: 30000)
 
   ## Examples
 
@@ -80,7 +83,7 @@ defmodule RouterosApi do
       ])
   """
 
-  alias RouterosApi.{Connection, Pool}
+  alias RouterosApi.{Connection, Error, Pool}
 
   @type connection :: pid() | atom()
   @type config :: %{
@@ -90,7 +93,8 @@ defmodule RouterosApi do
           optional(:port) => non_neg_integer(),
           optional(:ssl) => boolean(),
           optional(:ssl_opts) => keyword(),
-          optional(:timeout) => non_neg_integer()
+          optional(:timeout) => timeout(),
+          optional(:command_timeout) => timeout()
         }
 
   @doc """
@@ -99,7 +103,9 @@ defmodule RouterosApi do
   Auto-detects whether to use TLS based on the port number.
   Port 8729 will use TLS, all other ports will use plain TCP.
 
-  Returns `{:ok, connection}` on success or `{:error, reason}` on failure.
+  Returns `{:ok, connection}` on success or `{:error, %RouterosApi.Error{}}`
+  on failure. The connection process is linked to the caller; a failed
+  connection attempt does not crash the caller.
 
   ## Examples
 
@@ -190,6 +196,16 @@ defmodule RouterosApi do
 
   Accepts either a connection PID or a pool name (atom).
 
+  All errors are returned as `RouterosApi.Error` structs; see that module
+  for the possible `:type` values.
+
+  ## Options
+
+  - `:timeout` - Command timeout in milliseconds, overriding the
+    configured `:command_timeout`
+  - `:pool_timeout` - For pools, how long to wait for a free connection
+    (default: 5000)
+
   ## Examples
 
       # With direct connection
@@ -212,19 +228,21 @@ defmodule RouterosApi do
         "=interface=bridge"
       ])
   """
-  @spec command(connection(), [String.t()]) :: {:ok, [map()]} | {:error, term()}
-  def command(conn, words) when is_pid(conn) and is_list(words) do
-    Connection.command(conn, words)
+  @spec command(connection(), [String.t()], keyword()) :: {:ok, [map()]} | {:error, Error.t()}
+  def command(conn, words, opts \\ [])
+
+  def command(conn, words, opts) when is_pid(conn) and is_list(words) do
+    Connection.command(conn, words, opts)
   end
 
-  def command(pool_name, words) when is_atom(pool_name) and is_list(words) do
-    Pool.command(pool_name, words)
+  def command(pool_name, words, opts) when is_atom(pool_name) and is_list(words) do
+    Pool.command(pool_name, words, opts)
   end
 
   @doc """
   Executes a command on the RouterOS device, raising on error.
 
-  Similar to `command/2` but raises a `RouterosApi.Error` exception
+  Similar to `command/3` but raises a `RouterosApi.Error` exception
   on failure instead of returning an error tuple.
 
   Returns the data directly on success.
@@ -233,11 +251,11 @@ defmodule RouterosApi do
 
       interfaces = RouterosApi.command!(conn, ["/interface/print"])
   """
-  @spec command!(connection(), [String.t()]) :: [map()]
-  def command!(conn, words) when is_list(words) do
-    case command(conn, words) do
+  @spec command!(connection(), [String.t()], keyword()) :: [map()]
+  def command!(conn, words, opts \\ []) when is_list(words) do
+    case command(conn, words, opts) do
       {:ok, data} -> data
-      {:error, error} -> raise error
+      {:error, %Error{} = error} -> raise error
     end
   end
 end

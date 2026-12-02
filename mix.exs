@@ -1,14 +1,15 @@
 defmodule RouterosApi.MixProject do
   use Mix.Project
 
-  @version "0.3.0"
+  @version "0.4.0"
   @source_url "https://github.com/jlbyh2o/routeros_api"
 
   def project do
     [
       app: :routeros_api,
       version: @version,
-      elixir: "~> 1.14",
+      elixir: "~> 1.15",
+      elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       description: description(),
@@ -27,6 +28,9 @@ defmodule RouterosApi.MixProject do
       mod: {RouterosApi.Application, []}
     ]
   end
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_), do: ["lib"]
 
   # Run "mix help deps" to learn about dependencies.
   defp deps do
@@ -74,8 +78,7 @@ defmodule RouterosApi.MixProject do
       plt_add_apps: [:ex_unit, :mix],
       flags: [
         :unmatched_returns,
-        :error_handling,
-        :underspecs
+        :error_handling
       ]
     ]
   end

@@ -33,14 +33,24 @@ defmodule RouterosApi.Pool do
   - `:pool_size` - Number of connections in pool (optional, default: 5)
   - `:ssl` - Use TLS (optional, auto-detected from port)
   - `:ssl_opts` - SSL options (optional)
-  - `:timeout` - Connection timeout (optional, default: 5000)
+  - `:timeout` - Connect and login timeout (optional, default: 5000)
+  - `:command_timeout` - Command timeout (optional, default: 30000)
+
+  ## Behavior
+
+  The pool starts even if the router is unreachable. Each connection
+  connects in the background and reconnects on the next command after a
+  failure, so the pool recovers on its own when the router comes back.
+  While the router is down, commands return
+  `{:error, %RouterosApi.Error{type: :connection_failed}}`.
   """
 
   @behaviour NimblePool
 
-  alias RouterosApi.Connection
+  alias RouterosApi.{Config, Connection, Error}
 
   @default_pool_size 5
+  @default_pool_timeout 5_000
 
   @doc """
   Returns a child specification for starting the pool under a supervisor.
@@ -72,42 +82,37 @@ defmodule RouterosApi.Pool do
         pool_size: 10
       )
   """
+  @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    # Extract pool-specific options
     name = Keyword.fetch!(opts, :name)
     pool_size = Keyword.get(opts, :pool_size, @default_pool_size)
 
-    # Connection config (remove pool-specific keys)
-    conn_config =
-      opts
-      |> Keyword.delete(:name)
-      |> Keyword.delete(:pool_size)
-      |> Map.new()
+    # Validates required keys up front so a misconfigured pool fails at boot.
+    config = opts |> Keyword.drop([:name, :pool_size]) |> Config.new()
 
-    # NimblePool options
-    pool_opts = [
-      worker: {__MODULE__, conn_config},
-      pool_size: pool_size,
-      name: name
-    ]
-
-    NimblePool.start_link(pool_opts)
+    NimblePool.start_link(worker: {__MODULE__, config}, pool_size: pool_size, name: name)
   end
 
   @doc """
   Executes a command using a connection from the pool.
 
+  ## Options
+
+  - `:timeout` - Command timeout, overriding the configured `:command_timeout`
+  - `:pool_timeout` - How long to wait for a free connection (default: 5000)
+
+  Returns `{:error, %RouterosApi.Error{type: :timeout}}` if no connection
+  becomes free within `:pool_timeout`.
+
   ## Examples
 
       {:ok, result} = RouterosApi.Pool.command(:my_pool, ["/interface/print"])
   """
-  def command(pool_name, words) when is_atom(pool_name) and is_list(words) do
+  @spec command(atom(), [String.t()], keyword()) :: {:ok, [map()]} | {:error, Error.t()}
+  def command(pool_name, words, opts \\ []) when is_atom(pool_name) and is_list(words) do
     start_time = System.monotonic_time()
-
-    metadata = %{
-      pool: pool_name,
-      command: List.first(words)
-    }
+    metadata = %{pool: pool_name, command: List.first(words)}
+    pool_timeout = Keyword.get(opts, :pool_timeout, @default_pool_timeout)
 
     :telemetry.execute(
       [:routeros_api, :pool, :checkout],
@@ -115,81 +120,74 @@ defmodule RouterosApi.Pool do
       metadata
     )
 
-    result =
+    try do
       NimblePool.checkout!(
         pool_name,
         :checkout,
-        fn _from, conn ->
-          result = Connection.command(conn, words)
-          {result, conn}
-        end
+        fn _from, conn -> {Connection.command(conn, words, opts), conn} end,
+        pool_timeout
       )
+    catch
+      :exit, {:timeout, {NimblePool, :checkout, _}} ->
+        {:error, Error.new(:timeout, "No pool connection available within #{pool_timeout}ms")}
 
-    duration = System.monotonic_time() - start_time
-
-    :telemetry.execute(
-      [:routeros_api, :pool, :checkin],
-      %{duration: duration},
-      metadata
-    )
-
-    result
+      :exit, {reason, {NimblePool, :checkout, _}} when reason in [:noproc, :shutdown] ->
+        {:error,
+         Error.new(:closed, "Pool #{inspect(pool_name)} is not running", %{reason: reason})}
+    after
+      :telemetry.execute(
+        [:routeros_api, :pool, :checkin],
+        %{duration: System.monotonic_time() - start_time},
+        metadata
+      )
+    end
   end
 
   ## NimblePool Callbacks
 
   @impl NimblePool
-  def init_pool(conn_config) do
-    {:ok, conn_config}
+  def init_pool(config) do
+    {:ok, config}
+  end
+
+  # Connections connect in the background and reconnect on demand, so
+  # starting a worker never fails even if the router is unreachable.
+  @impl NimblePool
+  def init_worker(config) do
+    {:ok, conn} = Connection.start_link(config, connect: :async)
+    {:ok, conn, config}
   end
 
   @impl NimblePool
-  def init_worker(conn_config) do
-    # Start a connection
-    case Connection.start_link(conn_config) do
-      {:ok, conn} ->
-        {:ok, conn, conn_config}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  @impl NimblePool
-  def handle_checkout(:checkout, _from, conn, conn_config) do
-    # Check if connection is still alive
+  def handle_checkout(:checkout, _from, conn, config) do
     if Process.alive?(conn) do
-      {:ok, conn, conn, conn_config}
+      {:ok, conn, conn, config}
     else
-      # Connection died, create a new one
-      case Connection.start_link(conn_config) do
-        {:ok, new_conn} ->
-          {:ok, new_conn, new_conn, conn_config}
-
-        {:error, reason} ->
-          {:remove, reason, conn_config}
-      end
+      {:ok, new_conn} = Connection.start_link(config, connect: :async)
+      {:ok, new_conn, new_conn, config}
     end
   end
 
   @impl NimblePool
-  def handle_checkin(_client_state, _from, conn, conn_config) do
-    # Connection is being returned to pool
+  def handle_checkin(conn, _from, _old_conn, config) do
     if Process.alive?(conn) do
-      {:ok, conn, conn_config}
+      {:ok, conn, config}
     else
-      # Connection died, remove it
-      {:remove, :dead, conn_config}
+      {:remove, :dead, config}
     end
   end
 
+  # The pool traps exits; replace an idle connection process that died.
   @impl NimblePool
-  def terminate_worker(_reason, conn, conn_config) do
-    # Clean up connection
+  def handle_info({:EXIT, conn, _reason}, conn), do: {:remove, :dead}
+  def handle_info(_message, conn), do: {:ok, conn}
+
+  @impl NimblePool
+  def terminate_worker(_reason, conn, config) do
     if Process.alive?(conn) do
       Connection.stop(conn)
     end
 
-    {:ok, conn_config}
+    {:ok, config}
   end
 end

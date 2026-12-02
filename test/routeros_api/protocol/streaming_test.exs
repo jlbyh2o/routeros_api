@@ -46,13 +46,13 @@ defmodule RouterosApi.Protocol.StreamingTest do
       # 0x80 | (200 >> 8) = 0x80, second byte = 200
       assert {:ok, 200, "rest"} = Streaming.decode_length_from_buffer(<<0x80, 200, "rest">>)
 
-      # Max 2-byte: 16383 = 0x3FFF -> 0x80 | 0x3F = 0xBF, 0xFF
-      assert {:ok, 16383, <<>>} = Streaming.decode_length_from_buffer(<<0xBF, 0xFF>>)
+      # Max 2-byte: 16_383 = 0x3FFF -> 0x80 | 0x3F = 0xBF, 0xFF
+      assert {:ok, 16_383, <<>>} = Streaming.decode_length_from_buffer(<<0xBF, 0xFF>>)
     end
 
     test "decodes 3-byte length" do
-      # 16384 = 0x4000 -> 0xC0 | 0x00 = 0xC0, 0x40, 0x00
-      assert {:ok, 16384, <<>>} = Streaming.decode_length_from_buffer(<<0xC0, 0x40, 0x00>>)
+      # 16_384 = 0x4000 -> 0xC0 | 0x00 = 0xC0, 0x40, 0x00
+      assert {:ok, 16_384, <<>>} = Streaming.decode_length_from_buffer(<<0xC0, 0x40, 0x00>>)
     end
 
     test "returns incomplete for empty buffer" do

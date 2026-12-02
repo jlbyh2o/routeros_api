@@ -78,3 +78,5 @@ Thumbs.db
 debug.exs
 test_simple.exs
 scratch.exs
+# Local integration test router credentials
+.env.integration

@@ -151,7 +151,7 @@ defmodule RouterosApi.IntegrationTest do
 
       assert {:ok, interfaces} = RouterosApi.command(conn, ["/interface/print"])
       assert is_list(interfaces)
-      assert length(interfaces) > 0
+      assert interfaces != []
 
       first_interface = List.first(interfaces)
       assert Map.has_key?(first_interface, "name")

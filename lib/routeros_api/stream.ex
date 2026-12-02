@@ -72,7 +72,7 @@ defmodule RouterosApi.Stream do
   alias RouterosApi.{Error, StreamConnection}
 
   @type stream_opts :: [
-          timeout: pos_integer()
+          timeout: timeout()
         ]
 
   @doc """
@@ -116,7 +116,9 @@ defmodule RouterosApi.Stream do
 
   - `conn` - StreamConnection pid from `connect/1`
   - `words` - Command words (e.g., `["/interface/monitor-traffic", "=interface=ether1"]`)
-  - `opts` - Options (currently unused, reserved for future use)
+  - `opts` - Options:
+    - `:timeout` - Raise a `:timeout` error if no data arrives for this many
+      milliseconds (default: `:infinity`)
 
   ## Returns
 
@@ -200,58 +202,68 @@ defmodule RouterosApi.Stream do
   # This ensures messages are sent to the consuming process, not the
   # process that called monitor/3.
   defp build_lazy_stream(conn, words, opts) do
+    idle_timeout = Keyword.get(opts, :timeout, :infinity)
+
     Stream.resource(
-      # Start function - called when stream is first consumed
-      # This runs in the consuming process, so self() is correct
+      # Runs in the consuming process, so stream messages are sent to it.
       fn ->
+        monitor = Process.monitor(conn)
+
         case StreamConnection.start_stream(conn, words, opts) do
           {:ok, ref} ->
-            {conn, ref, :active}
+            {conn, ref, monitor}
 
           {:error, reason} ->
-            # Return error state to be handled in next function
-            {:error, reason}
+            Process.demonitor(monitor, [:flush])
+            raise Error.new(:stream_error, "Failed to start stream: #{inspect(reason)}")
         end
       end,
-
-      # Next function - get next element
       fn
-        {:error, reason} ->
-          raise Error.new(:stream_error, "Failed to start stream: #{inspect(reason)}")
+        {_conn, _ref, :done} = acc ->
+          {:halt, acc}
 
-        {conn, ref, :active} ->
+        {conn, ref, monitor} = acc ->
           receive do
             {:stream_data, ^ref, data} ->
-              {[data], {conn, ref, :active}}
+              {[data], acc}
 
             {:stream_done, ^ref} ->
+              Process.demonitor(monitor, [:flush])
               {:halt, {conn, ref, :done}}
 
             {:stream_error, ^ref, %Error{} = error} ->
+              Process.demonitor(monitor, [:flush])
               raise error
 
             {:stream_error, ^ref, error} ->
+              Process.demonitor(monitor, [:flush])
               raise Error.new(:stream_error, "Stream error: #{inspect(error)}")
+
+            {:DOWN, ^monitor, :process, _pid, reason} ->
+              raise Error.new(:closed, "Stream connection exited: #{inspect(reason)}")
+          after
+            # The after-function below cancels the stream.
+            idle_timeout ->
+              raise Error.new(:timeout, "No stream data within #{idle_timeout}ms")
           end
-
-        {_conn, _ref, :done} ->
-          {:halt, {nil, nil, :done}}
       end,
-
-      # Cleanup function - called when stream ends
       fn
-        {:error, _reason} ->
+        {_conn, _ref, :done} ->
           :ok
 
-        {conn, ref, :active} when is_pid(conn) and is_reference(ref) ->
-          # Stream was halted early, cancel it
-          StreamConnection.cancel_stream(conn, ref)
+        {conn, ref, monitor} ->
+          # Halted early (e.g. Stream.take/2): cancel on the router. The
+          # cancel is synchronous, so no further messages will arrive.
+          Process.demonitor(monitor, [:flush])
 
-          # Drain any remaining messages
+          _ =
+            try do
+              StreamConnection.cancel_stream(conn, ref)
+            catch
+              :exit, _ -> :ok
+            end
+
           drain_messages(ref)
-
-        _ ->
-          :ok
       end
     )
   end
@@ -259,10 +271,10 @@ defmodule RouterosApi.Stream do
   defp drain_messages(ref) do
     receive do
       {:stream_data, ^ref, _data} -> drain_messages(ref)
-      {:stream_done, ^ref} -> :ok
-      {:stream_error, ^ref, _error} -> :ok
+      {:stream_done, ^ref} -> drain_messages(ref)
+      {:stream_error, ^ref, _error} -> drain_messages(ref)
     after
-      100 -> :ok
+      0 -> :ok
     end
   end
 end

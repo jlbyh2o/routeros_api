@@ -4,12 +4,15 @@ defmodule RouterosApi.Error do
 
   ## Error Types
 
-  - `:trap` - Error from RouterOS (e.g., invalid command, permission denied)
-  - `:fatal` - Fatal error from RouterOS (connection will be closed)
-  - `:timeout` - Network timeout
-  - `:closed` - Connection closed
-  - `:auth_failed` - Authentication failed
-  - `:connection_failed` - Failed to establish connection
+  - `:trap` - Error from RouterOS (e.g., invalid command, permission denied).
+    The connection stays usable. `details` may contain `:category`.
+  - `:fatal` - Fatal error from RouterOS (the router closes the connection)
+  - `:timeout` - The router did not answer within the command timeout, or
+    the pool had no free connection in time
+  - `:closed` - The connection was lost while running a command
+  - `:auth_failed` - The router rejected the username or password
+  - `:connection_failed` - Failed to establish the connection. `details`
+    contains the underlying `:reason`.
   - `:stream_cancelled` - Stream was cancelled
   - `:stream_error` - Error during stream processing
   """
@@ -30,7 +33,7 @@ defmodule RouterosApi.Error do
           details: map()
         }
 
-  defexception [:type, :message, :details]
+  defexception [:type, :message, details: %{}]
 
   @doc """
   Creates a new error struct.
