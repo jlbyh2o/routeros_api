@@ -4,7 +4,7 @@ defmodule RouterosApi.StreamIntegrationTest do
   Requires RouterOS 7.x with API access.
 
   These tests are tagged with :integration and :streaming and are excluded by default.
-  Run with: mix test --include streaming
+  Run with: mix test --include integration
   """
 
   use ExUnit.Case
@@ -13,9 +13,9 @@ defmodule RouterosApi.StreamIntegrationTest do
   @moduletag :streaming
 
   # Test configuration - update these for your environment
-  @test_host System.get_env("ROUTEROS_HOST", "10.242.1.114")
-  @test_user System.get_env("ROUTEROS_USER", "api")
-  @test_pass System.get_env("ROUTEROS_PASS", "api")
+  @test_host System.get_env("ROUTER_HOST", "10.242.1.114")
+  @test_user System.get_env("ROUTER_USER", "admin")
+  @test_pass System.get_env("ROUTER_PASS", "password")
 
   defp config do
     %{
@@ -70,7 +70,7 @@ defmodule RouterosApi.StreamIntegrationTest do
         samples = stream |> Enum.to_list()
 
         # Should have received some samples
-        assert length(samples) > 0
+        assert samples != []
 
         # Each sample should have traffic data
         sample = hd(samples)
@@ -146,16 +146,22 @@ defmodule RouterosApi.StreamIntegrationTest do
           5000 -> flunk("No data received")
         end
 
-        # Cancel the stream
+        # Cancel is synchronous: once it returns the router has confirmed it.
         assert :ok = RouterosApi.Stream.cancel(conn, ref)
 
-        # Should receive done message
-        receive do
-          {:stream_done, ^ref} -> :ok
-          {:stream_error, ^ref, _} -> :ok
-        after
-          5000 -> flunk("No completion message after cancel")
-        end
+        # A cancelled stream sends neither :stream_done nor :stream_error.
+        refute_receive {:stream_done, ^ref}, 500
+        refute_receive {:stream_error, ^ref, _}
+
+        # The connection is immediately usable for a new stream, and the
+        # cancel's own reply must not end it early.
+        {:ok, stream} =
+          RouterosApi.Stream.monitor(conn, [
+            "/interface/monitor-traffic",
+            "=interface=#{interface}"
+          ])
+
+        assert [_, _] = stream |> Stream.take(2) |> Enum.to_list()
       end
     end
   end

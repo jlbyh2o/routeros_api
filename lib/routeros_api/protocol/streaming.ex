@@ -147,7 +147,7 @@ defmodule RouterosApi.Protocol.Streaming do
 
       {:ok, len, rest} ->
         if byte_size(rest) >= len do
-          <<word::binary-size(len), remaining::binary>> = rest
+          {word, remaining} = :erlang.split_binary(rest, len)
           {:ok, word, remaining}
         else
           :incomplete
@@ -219,6 +219,20 @@ defmodule RouterosApi.Protocol.Streaming do
     :incomplete
   end
 
+  # 5 byte length (0xF0)
+  def decode_length_from_buffer(<<0xF0, len::32, rest::binary>>) do
+    {:ok, len, rest}
+  end
+
+  def decode_length_from_buffer(<<0xF0, _::binary>>) do
+    :incomplete
+  end
+
+  # 0xF1 - 0xFF are reserved control bytes and never valid here.
+  def decode_length_from_buffer(<<byte, _::binary>>) do
+    raise ArgumentError, "invalid RouterOS length prefix: 0x#{Integer.to_string(byte, 16)}"
+  end
+
   @doc """
   Extracts the status from a parsed sentence.
 
@@ -237,7 +251,7 @@ defmodule RouterosApi.Protocol.Streaming do
 
   ## Examples
 
-      iex> RouterosApi.Protocol.Streaming.extract_tag([{false, "=.tag=s123"}, {:re, "!re"}])
+      iex> RouterosApi.Protocol.Streaming.extract_tag([{:re, "!re"}, {false, ".tag=s123"}])
       "s123"
 
       iex> RouterosApi.Protocol.Streaming.extract_tag([{:done, "!done"}])
@@ -245,7 +259,9 @@ defmodule RouterosApi.Protocol.Streaming do
   """
   @spec extract_tag([{atom() | false, String.t()}]) :: String.t() | nil
   def extract_tag(tagged_words) do
+    # RouterOS sends `.tag=<tag>`; `=.tag=<tag>` is accepted for compatibility.
     Enum.find_value(tagged_words, fn
+      {false, ".tag=" <> tag} -> tag
       {false, "=.tag=" <> tag} -> tag
       _ -> nil
     end)

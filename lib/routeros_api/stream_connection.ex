@@ -24,50 +24,59 @@ defmodule RouterosApi.StreamConnection do
       # Receive messages in the calling process:
       # {:stream_data, ref, %{"rx-bits-per-second" => "1234", ...}}
       # {:stream_done, ref}
-      # {:stream_error, ref, error}
+      # {:stream_error, ref, %RouterosApi.Error{}}
 
-      RouterosApi.StreamConnection.cancel_stream(conn, ref)
+      :ok = RouterosApi.StreamConnection.cancel_stream(conn, ref)
+
+  ## Cancellation
+
+  `cancel_stream/2` blocks until the router confirms the cancellation, so the
+  connection is ready for the next stream when it returns. No
+  `{:stream_done, ref}` or `{:stream_error, ref, _}` message is sent for a
+  cancelled stream; `{:stream_data, ref, _}` messages sent before the cancel
+  may still be in the caller's mailbox.
+
+  If the process that started the stream exits, the stream is cancelled.
+
+  ## Connection loss
+
+  If the socket closes or fails, the owner of an active stream receives
+  `{:stream_error, ref, %RouterosApi.Error{type: :closed}}` and the
+  connection process stops with reason `:normal`.
   """
 
   use GenServer
-  require Logger
 
-  alias RouterosApi.{Auth, Error, Protocol, Response}
+  alias RouterosApi.{Config, Error, Protocol, Response, Transport}
   alias RouterosApi.Protocol.Streaming
 
-  @default_timeout 5000
-  @default_plain_port 8728
-  @default_tls_port 8729
+  @connect_event [:routeros_api, :stream, :connect]
 
   defstruct [
+    :config,
     :socket,
-    :host,
-    :port,
-    :username,
-    :password,
-    :ssl,
-    :ssl_opts,
-    :timeout,
     :owner,
+    :owner_monitor,
     :stream_ref,
     :tag,
-    :buffer,
-    :status,
-    :data_count
+    :cancel_from,
+    :cancel_timer,
+    :start_time,
+    buffer: <<>>,
+    status: :idle,
+    data_count: 0
   ]
 
   @type t :: %__MODULE__{
-          socket: :gen_tcp.socket() | :ssl.sslsocket() | nil,
-          host: String.t(),
-          port: non_neg_integer(),
-          username: String.t(),
-          password: String.t(),
-          ssl: boolean(),
-          ssl_opts: keyword(),
-          timeout: non_neg_integer(),
+          config: Config.t(),
+          socket: Protocol.socket() | nil,
           owner: pid() | nil,
+          owner_monitor: reference() | nil,
           stream_ref: reference() | nil,
           tag: String.t() | nil,
+          cancel_from: GenServer.from() | nil,
+          cancel_timer: reference() | nil,
+          start_time: integer() | nil,
           buffer: binary(),
           status: :idle | :streaming | :cancelling,
           data_count: non_neg_integer()
@@ -76,21 +85,34 @@ defmodule RouterosApi.StreamConnection do
   ## Client API
 
   @doc """
-  Starts a StreamConnection GenServer.
+  Starts a StreamConnection GenServer linked to the caller.
+
+  Connects and logs in before returning. A failure is returned as
+  `{:error, %RouterosApi.Error{}}` without crashing the caller.
 
   ## Options
 
-  - `:host` - Router hostname or IP address (required)
-  - `:port` - Port number (optional, defaults to 8728 for plain, 8729 for TLS)
-  - `:username` - RouterOS username (required)
-  - `:password` - RouterOS password (required)
-  - `:ssl` - Boolean, use TLS connection (optional, auto-detected from port)
-  - `:ssl_opts` - SSL options (optional)
-  - `:timeout` - Connection timeout in milliseconds (optional, default: 5000)
+  See `RouterosApi.Config`. `:timeout` also bounds how long `cancel_stream/2`
+  waits for the router to confirm a cancellation.
   """
-  @spec start_link(map()) :: GenServer.on_start()
-  def start_link(config) when is_map(config) do
-    GenServer.start_link(__MODULE__, config)
+  @spec start_link(map() | keyword() | Config.t()) :: {:ok, pid()} | {:error, Error.t()}
+  def start_link(config) do
+    config = Config.new(config)
+
+    with {:ok, socket} <- Transport.connect(config, @connect_event) do
+      {:ok, pid} = GenServer.start_link(__MODULE__, config)
+
+      case Transport.controlling_process(socket, pid) do
+        :ok ->
+          :ok = GenServer.call(pid, {:handoff, socket})
+          {:ok, pid}
+
+        {:error, reason} ->
+          _ = Protocol.close_socket(socket)
+          GenServer.stop(pid)
+          {:error, Transport.socket_error(reason)}
+      end
+    end
   end
 
   @doc """
@@ -110,9 +132,7 @@ defmodule RouterosApi.StreamConnection do
   end
 
   @doc """
-  Cancels an active stream.
-
-  Sends a cancel command to RouterOS and stops the stream.
+  Cancels an active stream and waits for the router to confirm.
   """
   @spec cancel_stream(GenServer.server(), reference()) :: :ok | {:error, term()}
   def cancel_stream(server, ref) do
@@ -120,71 +140,36 @@ defmodule RouterosApi.StreamConnection do
   end
 
   @doc """
-  Stops the connection.
+  Stops the connection. Returns `:ok` if it is already stopped.
   """
   @spec stop(GenServer.server()) :: :ok
   def stop(server) do
     GenServer.stop(server, :normal)
+  catch
+    :exit, :noproc -> :ok
+    :exit, {:noproc, _} -> :ok
   end
 
   ## Server Callbacks
 
   @impl true
-  def init(config) do
-    state = parse_config(config)
-
-    start_time = System.monotonic_time()
-
-    metadata = %{
-      host: state.host,
-      port: state.port,
-      ssl: state.ssl
-    }
-
-    :telemetry.execute(
-      [:routeros_api, :stream, :connect, :start],
-      %{system_time: System.system_time()},
-      metadata
-    )
-
-    case connect_and_auth(state) do
-      {:ok, socket} ->
-        duration = System.monotonic_time() - start_time
-
-        :telemetry.execute(
-          [:routeros_api, :stream, :connect, :stop],
-          %{duration: duration},
-          metadata
-        )
-
-        {:ok, %{state | socket: socket, buffer: <<>>, status: :idle, data_count: 0}}
-
-      {:error, reason} ->
-        duration = System.monotonic_time() - start_time
-
-        :telemetry.execute(
-          [:routeros_api, :stream, :connect, :exception],
-          %{duration: duration},
-          Map.put(metadata, :reason, reason)
-        )
-
-        {:stop, reason}
-    end
+  def init(%Config{} = config) do
+    {:ok, %__MODULE__{config: config}}
   end
 
   @impl true
+  def handle_call({:handoff, socket}, _from, state) do
+    # Stay in active-once mode for the life of the connection so a closed
+    # socket is noticed even while idle.
+    :ok = Protocol.set_active_once(socket)
+    {:reply, :ok, %{state | socket: socket}}
+  end
+
   def handle_call({:start_stream, words, _opts, owner}, _from, %{status: :idle} = state) do
     tag = Streaming.generate_tag()
     ref = make_ref()
-    tagged_words = Streaming.add_tag(words, tag)
 
-    start_time = System.monotonic_time()
-
-    metadata = %{
-      host: state.host,
-      command: List.first(words),
-      tag: tag
-    }
+    metadata = %{host: state.config.host, command: List.first(words), tag: tag}
 
     :telemetry.execute(
       [:routeros_api, :stream, :start],
@@ -192,31 +177,23 @@ defmodule RouterosApi.StreamConnection do
       metadata
     )
 
-    case Protocol.write_sentence(state.socket, tagged_words) do
+    case Protocol.write_sentence(state.socket, Streaming.add_tag(words, tag)) do
       :ok ->
-        # Switch to active mode to receive async messages
-        case Protocol.set_active_once(state.socket) do
-          :ok ->
-            new_state = %{
-              state
-              | owner: owner,
-                stream_ref: ref,
-                tag: tag,
-                status: :streaming,
-                buffer: <<>>,
-                data_count: 0
-            }
+        state = %{
+          state
+          | owner: owner,
+            owner_monitor: Process.monitor(owner),
+            stream_ref: ref,
+            tag: tag,
+            status: :streaming,
+            data_count: 0,
+            start_time: System.monotonic_time()
+        }
 
-            # Store start time for duration tracking
-            new_state = Map.put(new_state, :start_time, start_time)
-            {:reply, {:ok, ref}, new_state}
-
-          {:error, reason} ->
-            {:reply, {:error, reason}, state}
-        end
+        {:reply, {:ok, ref}, state}
 
       {:error, reason} ->
-        {:reply, {:error, reason}, state}
+        {:reply, {:error, Transport.socket_error(reason)}, state}
     end
   end
 
@@ -224,17 +201,10 @@ defmodule RouterosApi.StreamConnection do
     {:reply, {:error, Error.new(:stream_error, "Stream already active")}, state}
   end
 
-  def handle_call({:cancel_stream, ref}, _from, %{stream_ref: ref, status: :streaming} = state) do
-    cancel_words = Streaming.cancel_command(state.tag)
-
-    # We need to temporarily switch back to blocking mode to send cancel
-    # But we'll stay in streaming mode to receive the final !done
-    case Protocol.write_sentence(state.socket, cancel_words) do
-      :ok ->
-        {:reply, :ok, %{state | status: :cancelling}}
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
+  def handle_call({:cancel_stream, ref}, from, %{stream_ref: ref, status: :streaming} = state) do
+    case send_cancel(state) do
+      {:ok, state} -> {:noreply, %{state | cancel_from: from}}
+      {:error, error} -> {:reply, {:error, error}, state}
     end
   end
 
@@ -242,268 +212,166 @@ defmodule RouterosApi.StreamConnection do
     {:reply, {:error, Error.new(:stream_error, "No matching stream to cancel")}, state}
   end
 
-  # Handle TCP data
   @impl true
-  def handle_info({:tcp, socket, data}, %{socket: socket} = state) do
-    handle_socket_data(data, state)
+  def handle_info({tag, socket, data}, %{socket: socket} = state) when tag in [:tcp, :ssl] do
+    {sentences, rest} = Streaming.parse_partial(state.buffer <> data)
+    state = %{state | buffer: rest}
+
+    case Enum.reduce_while(sentences, {:cont, state}, fn sentence, {:cont, acc} ->
+           process_sentence(sentence, acc)
+         end) do
+      {:cont, state} ->
+        :ok = Protocol.set_active_once(socket)
+        {:noreply, state}
+
+      {:stop, state} ->
+        {:stop, :normal, state}
+    end
   end
 
-  # Handle SSL data
-  def handle_info({:ssl, socket, data}, %{socket: socket} = state) do
-    handle_socket_data(data, state)
+  def handle_info({tag, socket}, %{socket: socket} = state)
+      when tag in [:tcp_closed, :ssl_closed] do
+    {:stop, :normal, fail_stream(Error.new(:closed, "Connection closed"), state)}
   end
 
-  # Handle TCP close
-  def handle_info({:tcp_closed, socket}, %{socket: socket} = state) do
-    handle_socket_closed(state)
+  def handle_info({tag, socket, reason}, %{socket: socket} = state)
+      when tag in [:tcp_error, :ssl_error] do
+    {:stop, :normal, fail_stream(Transport.socket_error(reason), state)}
   end
 
-  # Handle SSL close
-  def handle_info({:ssl_closed, socket}, %{socket: socket} = state) do
-    handle_socket_closed(state)
+  # The stream owner exited: cancel the stream on the router.
+  def handle_info({:DOWN, mon, :process, _pid, _reason}, %{owner_monitor: mon} = state) do
+    state = %{state | owner: nil, owner_monitor: nil}
+
+    case state.status do
+      :streaming ->
+        case send_cancel(state) do
+          {:ok, state} -> {:noreply, state}
+          {:error, _} -> {:stop, :normal, state}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
-  # Handle TCP error
-  def handle_info({:tcp_error, socket, reason}, %{socket: socket} = state) do
-    handle_socket_error(reason, state)
-  end
-
-  # Handle SSL error
-  def handle_info({:ssl_error, socket, reason}, %{socket: socket} = state) do
-    handle_socket_error(reason, state)
-  end
-
-  @impl true
-  def terminate(_reason, state) do
-    if state.socket do
-      Protocol.close_socket(state.socket)
+  # The router did not confirm the cancellation in time; give up on this
+  # connection rather than risk mixing its output into the next stream.
+  def handle_info({:cancel_timeout, tag}, %{tag: tag, status: :cancelling} = state) do
+    if state.cancel_from do
+      GenServer.reply(state.cancel_from, {:error, Error.new(:timeout, "Cancel not confirmed")})
     end
 
+    {:stop, :normal, finish(state, :cancelled)}
+  end
+
+  def handle_info(_message, state) do
+    {:noreply, state}
+  end
+
+  @impl true
+  def terminate(_reason, %{socket: nil}), do: :ok
+
+  def terminate(_reason, state) do
+    _ = Protocol.close_socket(state.socket)
     :ok
   end
 
   ## Private Functions
 
-  defp parse_config(config) do
-    host = Map.fetch!(config, :host)
-    username = Map.fetch!(config, :username)
-    password = Map.fetch!(config, :password)
+  defp send_cancel(state) do
+    cancel_words = Streaming.add_tag(Streaming.cancel_command(state.tag), state.tag <> "-cancel")
 
-    port = Map.get(config, :port)
-    ssl = Map.get(config, :ssl)
-    ssl_opts = Map.get(config, :ssl_opts, [])
-    timeout = Map.get(config, :timeout, @default_timeout)
+    case Protocol.write_sentence(state.socket, cancel_words) do
+      :ok ->
+        timer = Process.send_after(self(), {:cancel_timeout, state.tag}, cancel_timeout(state))
+        {:ok, %{state | status: :cancelling, cancel_timer: timer}}
 
-    {port, ssl} =
-      cond do
-        port && ssl != nil -> {port, ssl}
-        port == @default_tls_port -> {port, true}
-        port -> {port, false}
-        ssl == true -> {@default_tls_port, true}
-        true -> {@default_plain_port, false}
-      end
-
-    %__MODULE__{
-      host: host,
-      port: port,
-      username: username,
-      password: password,
-      ssl: ssl,
-      ssl_opts: ssl_opts,
-      timeout: timeout
-    }
-  end
-
-  defp connect_and_auth(state) do
-    with {:ok, socket} <- establish_connection(state),
-         :ok <- Auth.login(socket, state.username, state.password) do
-      {:ok, socket}
-    else
       {:error, reason} ->
-        {:error, Error.new(:connection_failed, "Failed to connect: #{inspect(reason)}")}
+        {:error, Transport.socket_error(reason)}
     end
   end
 
-  defp establish_connection(%{ssl: true} = state) do
-    host_charlist = String.to_charlist(state.host)
+  defp cancel_timeout(%{config: %{timeout: :infinity}}), do: 5_000
+  defp cancel_timeout(%{config: %{timeout: timeout}}), do: timeout
 
-    opts = [
-      :binary,
-      {:active, false}
-      | state.ssl_opts
-    ]
-
-    :ssl.connect(host_charlist, state.port, opts, state.timeout)
-  end
-
-  defp establish_connection(state) do
-    host_charlist = String.to_charlist(state.host)
-
-    opts = [
-      :binary,
-      {:active, false}
-    ]
-
-    :gen_tcp.connect(host_charlist, state.port, opts, state.timeout)
-  end
-
-  defp handle_socket_data(data, state) do
-    buffer = state.buffer <> data
-    {sentences, remaining} = Streaming.parse_partial(buffer)
-
-    new_state = %{state | buffer: remaining}
-
-    # Process each complete sentence
-    {final_state, continue} =
-      Enum.reduce_while(sentences, {new_state, true}, fn sentence, {acc_state, _} ->
-        case process_sentence(sentence, acc_state) do
-          {:continue, updated_state} ->
-            {:cont, {updated_state, true}}
-
-          {:done, updated_state} ->
-            {:halt, {updated_state, false}}
-
-          {:error, updated_state} ->
-            {:halt, {updated_state, false}}
-        end
-      end)
-
-    if continue do
-      # Re-arm socket for more data
-      Protocol.set_active_once(state.socket)
-      {:noreply, final_state}
-    else
-      {:noreply, final_state}
-    end
-  end
-
+  # `!fatal` is never tagged and means the router is closing the connection.
   defp process_sentence(tagged_words, state) do
     status = Streaming.sentence_status(tagged_words)
-    sentence_tag = Streaming.extract_tag(tagged_words)
+    words = Enum.map(tagged_words, fn {_status, word} -> word end)
 
-    # Only process sentences matching our tag (or no tag for backward compat)
-    if sentence_tag == nil or sentence_tag == state.tag do
-      case status do
-        :re ->
-          # Data sentence - send to owner
-          words = Enum.map(tagged_words, fn {_status, word} -> word end)
-          data = Response.parse_sentence(words)
-          send(state.owner, {:stream_data, state.stream_ref, data})
+    cond do
+      status == :fatal ->
+        {:error, error} = Response.parse([words])
+        {:halt, {:stop, fail_stream(error, state)}}
 
-          updated_state = %{state | data_count: state.data_count + 1}
-          {:continue, updated_state}
+      state.tag != nil and Streaming.extract_tag(tagged_words) == state.tag ->
+        {:cont, {:cont, handle_stream_sentence(status, words, state)}}
 
-        :done ->
-          # Stream complete
-          emit_stream_stop(state, :completed)
-          send(state.owner, {:stream_done, state.stream_ref})
-
-          reset_state = %{
-            state
-            | owner: nil,
-              stream_ref: nil,
-              tag: nil,
-              status: :idle,
-              data_count: 0
-          }
-
-          {:done, reset_state}
-
-        :trap ->
-          # Error from RouterOS
-          words = Enum.map(tagged_words, fn {_status, word} -> word end)
-          message = extract_error_message(words)
-          error = Error.new(:trap, message)
-
-          emit_stream_stop(state, :error)
-          send(state.owner, {:stream_error, state.stream_ref, error})
-
-          reset_state = %{
-            state
-            | owner: nil,
-              stream_ref: nil,
-              tag: nil,
-              status: :idle,
-              data_count: 0
-          }
-
-          {:error, reset_state}
-
-        :fatal ->
-          # Fatal error
-          words = Enum.map(tagged_words, fn {_status, word} -> word end)
-          message = extract_error_message(words)
-          error = Error.new(:fatal, message)
-
-          emit_stream_stop(state, :error)
-          send(state.owner, {:stream_error, state.stream_ref, error})
-
-          reset_state = %{
-            state
-            | owner: nil,
-              stream_ref: nil,
-              tag: nil,
-              status: :idle,
-              data_count: 0
-          }
-
-          {:error, reset_state}
-
-        nil ->
-          # Unknown sentence type, ignore
-          {:continue, state}
-      end
-    else
-      # Sentence for different tag, ignore
-      {:continue, state}
+      true ->
+        # Replies for a previous stream or for a /cancel command.
+        {:cont, {:cont, state}}
     end
   end
 
-  defp handle_socket_closed(state) do
-    if state.owner && state.stream_ref do
-      error = Error.new(:closed, "Connection closed")
-      emit_stream_stop(state, :error)
-      send(state.owner, {:stream_error, state.stream_ref, error})
-    end
-
-    {:stop, :normal, state}
+  defp handle_stream_sentence(:re, words, %{status: :streaming} = state) do
+    send(state.owner, {:stream_data, state.stream_ref, Response.parse_sentence(words)})
+    %{state | data_count: state.data_count + 1}
   end
 
-  defp handle_socket_error(reason, state) do
-    if state.owner && state.stream_ref do
-      error = Error.new(:stream_error, "Socket error: #{inspect(reason)}")
-      emit_stream_stop(state, :error)
-      send(state.owner, {:stream_error, state.stream_ref, error})
-    end
-
-    {:stop, {:error, reason}, state}
+  defp handle_stream_sentence(:trap, words, %{status: :streaming} = state) do
+    {:error, error} = Response.parse([words])
+    fail_stream(error, state)
   end
 
-  defp extract_error_message(words) do
-    Enum.find_value(words, "Unknown error", fn word ->
-      case Response.parse_attribute(word) do
-        {"message", msg} -> msg
-        _ -> nil
-      end
-    end)
+  defp handle_stream_sentence(:done, _words, %{status: :streaming} = state) do
+    send(state.owner, {:stream_done, state.stream_ref})
+    finish(state, :completed)
+  end
+
+  defp handle_stream_sentence(:done, _words, %{status: :cancelling} = state) do
+    if state.cancel_from, do: GenServer.reply(state.cancel_from, :ok)
+    finish(state, :cancelled)
+  end
+
+  # Data and the "interrupted" trap that arrive while cancelling are dropped.
+  defp handle_stream_sentence(_status, _words, state), do: state
+
+  defp fail_stream(_error, %{status: :idle} = state), do: state
+
+  defp fail_stream(error, state) do
+    if state.owner, do: send(state.owner, {:stream_error, state.stream_ref, error})
+    if state.cancel_from, do: GenServer.reply(state.cancel_from, {:error, error})
+    finish(state, :error)
+  end
+
+  defp finish(state, reason) do
+    emit_stream_stop(state, reason)
+    _ = state.owner_monitor && Process.demonitor(state.owner_monitor, [:flush])
+    _ = state.cancel_timer && Process.cancel_timer(state.cancel_timer)
+
+    %{
+      state
+      | owner: nil,
+        owner_monitor: nil,
+        stream_ref: nil,
+        tag: nil,
+        cancel_from: nil,
+        cancel_timer: nil,
+        start_time: nil,
+        status: :idle,
+        data_count: 0
+    }
   end
 
   defp emit_stream_stop(state, reason) do
     duration =
-      if Map.has_key?(state, :start_time) do
-        System.monotonic_time() - state.start_time
-      else
-        0
-      end
+      if state.start_time, do: System.monotonic_time() - state.start_time, else: 0
 
     :telemetry.execute(
       [:routeros_api, :stream, :stop],
       %{duration: duration, data_count: state.data_count},
-      %{
-        host: state.host,
-        tag: state.tag,
-        reason: reason
-      }
+      %{host: state.config.host, tag: state.tag, reason: reason}
     )
   end
 end

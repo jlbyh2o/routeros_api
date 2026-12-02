@@ -29,7 +29,7 @@ Add `routeros_api` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:routeros_api, "~> 0.3.0"}
+    {:routeros_api, "~> 0.4.0"}
   ]
 end
 ```
@@ -153,16 +153,35 @@ case RouterosApi.command(conn, ["/interface/print"]) do
   {:ok, data} ->
     IO.inspect(data)
 
+  # The router rejected the command; the connection is still usable
   {:error, %RouterosApi.Error{type: :trap, message: msg}} ->
     IO.puts("RouterOS error: #{msg}")
 
-  {:error, %RouterosApi.Error{type: :fatal}} ->
-    IO.puts("Fatal error - connection lost")
+  # The router did not answer in time, or the connection dropped.
+  # The next command reconnects automatically.
+  {:error, %RouterosApi.Error{type: type}} when type in [:timeout, :closed, :fatal] ->
+    IO.puts("Connection problem: #{type}")
 
-  {:error, reason} ->
-    IO.puts("Network error: #{inspect(reason)}")
+  # Could not (re)connect or log in
+  {:error, %RouterosApi.Error{type: type, message: msg}} when type in [:connection_failed, :auth_failed] ->
+    IO.puts("Cannot reach router: #{msg}")
 end
 ```
+
+Every error is a `RouterosApi.Error` struct. See its module docs for all types.
+
+### Timeouts and Reconnection
+
+Every command has a deadline (`:command_timeout`, default 30 seconds). Override
+it per call for commands that legitimately take longer:
+
+```elixir
+RouterosApi.command(conn, ["/system/backup/save", "=name=nightly"], timeout: 120_000)
+```
+
+When a command times out or the connection drops, the command returns an error
+and the next command reconnects. Commands are never retried automatically,
+because a command that timed out may still have run on the router.
 
 ## Configuration
 
@@ -176,7 +195,8 @@ All connection options:
   port: 8728,                  # Optional: Port (default: 8728 for TCP, 8729 for TLS)
   username: "admin",           # Required: RouterOS username
   password: "password",        # Required: RouterOS password
-  timeout: 5000,               # Optional: Connection timeout in ms (default: 5000)
+  timeout: 5000,               # Optional: Connect + login timeout in ms (default: 5000)
+  command_timeout: 30_000,     # Optional: Command timeout in ms or :infinity (default: 30000)
   ssl: false,                  # Optional: Force TLS (auto-detected from port)
   ssl_opts: []                 # Optional: SSL options (e.g., verify: :verify_none)
 })
@@ -212,9 +232,13 @@ end
 
 **Benefits of pooling:**
 - Handles concurrent requests efficiently
-- Automatic connection health checks
-- Connection recovery on failures
+- Starts even when the router is unreachable, so a router outage does not take down your application at boot
+- Each connection reconnects on its own after failures
 - Supervised connections
+
+While the router is down, pool commands return `{:error, %RouterosApi.Error{type: :connection_failed}}`.
+If every connection is busy, a command waits up to `:pool_timeout` (default 5000 ms, settable per call)
+and then returns `{:error, %RouterosApi.Error{type: :timeout}}`.
 
 ### Telemetry
 
@@ -371,7 +395,9 @@ end)
 
 - **Not compatible with connection pools** - Streams require dedicated connections
 - **One stream per connection** - Use sequential streams or multiple connections
-- **No automatic reconnection** - Connection loss terminates the stream
+- **No automatic reconnection** - Connection loss ends the stream with a `:closed` error and stops the stream connection
+- **Cancellation is synchronous** - `RouterosApi.Stream.cancel/2` returns once the router confirms, and no `:stream_done` message follows
+- **Idle timeout** - Pass `timeout: ms` to `RouterosApi.Stream.monitor/3` to raise a `:timeout` error if no data arrives in that time
 
 ### Stream Telemetry Events
 
@@ -398,10 +424,10 @@ Modern RouterOS versions use plain text authentication:
 
 ### RouterOS pre-6.43 (MD5 Challenge-Response)
 
-Older RouterOS versions use MD5 challenge-response authentication. The library automatically falls back to this method if plain text authentication fails:
+Older RouterOS versions answer the login with an MD5 challenge, and the library completes the challenge-response login automatically:
 
 ```elixir
-# Same code works - automatic fallback
+# Same code works
 {:ok, conn} = RouterosApi.connect(%{
   host: "192.168.88.1",
   username: "admin",
@@ -438,7 +464,8 @@ Older RouterOS versions use MD5 challenge-response authentication. The library a
 - Check network latency to the router
 
 **Connection Timeouts**
-- Increase timeout: `timeout: 10_000` (10 seconds)
+- Increase the connect timeout: `timeout: 10_000` (10 seconds)
+- For slow commands, increase `command_timeout` or pass `timeout:` to that command
 - Check router CPU usage
 - Verify network connectivity
 
@@ -454,8 +481,12 @@ The library includes comprehensive test coverage:
 # Run unit tests only
 mix test
 
-# Run all tests including integration tests
-mix test --include integration --include ssl_integration
+# Run all tests including integration tests against a real router
+ROUTER_HOST=192.168.88.1 ROUTER_USER=api ROUTER_PASS=secret \
+  mix test --include integration --include ssl_integration
+
+# Also test the legacy (pre-6.43) login against an old router
+ROUTER_LEGACY_HOST=192.168.88.2 mix test --include integration --include legacy_integration
 
 # Run with coverage
 mix test --cover
@@ -467,10 +498,13 @@ mix dialyzer
 mix credo --strict
 ```
 
+Integration tests read `ROUTER_HOST`, `ROUTER_PORT`, `ROUTER_SSL_PORT`, `ROUTER_USER`,
+`ROUTER_PASS`, and `ROUTER_LEGACY_HOST`. A MikroTik CHR VM works well as a test router.
+
 **Test Coverage:**
-- 109 tests (all passing)
 - Unit tests for all modules
-- Integration tests with real RouterOS device
+- Failure-mode tests (timeouts, dropped connections, legacy login, stream cancellation) against a fake router
+- Integration tests with real RouterOS devices
 - SSL/TLS integration tests
 - Connection pooling tests
 - Telemetry tests
@@ -479,15 +513,15 @@ mix credo --strict
 ## Compatibility
 
 **Tested with:**
-- Elixir 1.14 - 1.18
-- OTP 25 - 28
-- RouterOS 7.12.1 (stable)
-- RouterOS 6.x (MD5 auth fallback)
+- Elixir 1.15 - 1.20
+- OTP 26 - 29
+- RouterOS 7.25.2 (CHR)
+- RouterOS 6.42.12 (CHR, MD5 challenge-response login)
 
 **Supported RouterOS versions:**
 - RouterOS 7.x (plain text authentication)
 - RouterOS 6.43+ (plain text authentication)
-- RouterOS pre-6.43 (MD5 authentication fallback)
+- RouterOS pre-6.43 (MD5 challenge-response authentication)
 
 ## Development
 

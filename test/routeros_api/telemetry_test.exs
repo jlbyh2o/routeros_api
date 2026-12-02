@@ -22,9 +22,10 @@ defmodule RouterosApi.TelemetryTest do
     ]
 
     test_pid = self()
+    handler_id = "test-handler-#{:erlang.unique_integer()}"
 
     :telemetry.attach_many(
-      "test-handler-#{:erlang.unique_integer()}",
+      handler_id,
       events,
       fn event, measurements, metadata, _config ->
         send(test_pid, {:telemetry_event, event, measurements, metadata})
@@ -33,7 +34,7 @@ defmodule RouterosApi.TelemetryTest do
     )
 
     on_exit(fn ->
-      :telemetry.detach("test-handler-#{:erlang.unique_integer()}")
+      :telemetry.detach(handler_id)
     end)
 
     :ok

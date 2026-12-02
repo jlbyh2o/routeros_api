@@ -63,7 +63,7 @@ defmodule RouterosApi.SslIntegrationTest do
       # Test /interface/print
       {:ok, interfaces} = RouterosApi.command(conn, ["/interface/print"])
       assert is_list(interfaces)
-      assert length(interfaces) > 0
+      assert interfaces != []
       IO.puts("✓ /interface/print successful over TLS (#{length(interfaces)} interfaces)")
 
       # Test /system/resource/print

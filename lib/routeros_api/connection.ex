@@ -5,10 +5,12 @@ defmodule RouterosApi.Connection do
   Handles:
   - TCP or TLS connection establishment
   - Authentication
-  - Command execution
-  - Connection lifecycle
+  - Command execution with a timeout
+  - Reconnection after the connection is lost
 
   ## Configuration
+
+  See `RouterosApi.Config` for all options. The most common are:
 
   - `:host` - Router hostname or IP address (required)
   - `:port` - Port number (optional, defaults to 8728 for plain, 8729 for TLS)
@@ -16,7 +18,19 @@ defmodule RouterosApi.Connection do
   - `:password` - RouterOS password (required)
   - `:ssl` - Boolean, use TLS connection (optional, auto-detected from port)
   - `:ssl_opts` - SSL options (optional, e.g., `[verify: :verify_peer]`)
-  - `:timeout` - Connection timeout in milliseconds (optional, default: 5000)
+  - `:timeout` - Connect and login timeout in milliseconds (default: 5000)
+  - `:command_timeout` - Command timeout in milliseconds (default: 30000)
+
+  ## Connection loss
+
+  If the socket fails during a command (timeout, router reboot, network
+  drop) the command returns `{:error, %RouterosApi.Error{type: :timeout | :closed}}`,
+  the socket is closed, and the next command reconnects. A command is never
+  retried automatically, because it may already have run on the router.
+
+  Before sending a command, the connection checks whether the router has
+  already closed the idle socket and reconnects first if so. Commands are
+  not sent on a socket known to be dead.
 
   ## Example
 
@@ -32,128 +46,135 @@ defmodule RouterosApi.Connection do
   """
 
   use GenServer
-  require Logger
 
-  alias RouterosApi.{Auth, Error, Protocol, Response}
+  alias RouterosApi.{Config, Error, Protocol, Response, Transport}
 
-  @default_timeout 5000
-  @default_plain_port 8728
-  @default_tls_port 8729
+  @connection_event [:routeros_api, :connection]
 
-  defstruct [
-    :socket,
-    :host,
-    :port,
-    :username,
-    :password,
-    :ssl,
-    :ssl_opts,
-    :timeout
-  ]
+  defstruct [:config, :socket]
 
   @type t :: %__MODULE__{
-          socket: :gen_tcp.socket() | :ssl.sslsocket() | nil,
-          host: String.t(),
-          port: non_neg_integer(),
-          username: String.t(),
-          password: String.t(),
-          ssl: boolean(),
-          ssl_opts: keyword(),
-          timeout: non_neg_integer()
+          config: Config.t(),
+          socket: Protocol.socket() | nil
         }
 
   ## Client API
 
   @doc """
-  Starts a connection GenServer.
+  Starts a connection GenServer linked to the caller.
+
+  By default the connection is established and authenticated before this
+  function returns, and a failure is returned as `{:error, %RouterosApi.Error{}}`
+  without crashing the caller.
 
   ## Options
 
-  See module documentation for available options.
+  - `:connect` - `:sync` (default) connects before returning. `:async`
+    returns immediately and connects in the background; a failed connection
+    is retried on the next command. `RouterosApi.Pool` uses `:async` so the
+    pool starts even when the router is unreachable.
   """
-  @spec start_link(map()) :: GenServer.on_start()
-  def start_link(config) when is_map(config) do
-    GenServer.start_link(__MODULE__, config)
+  @spec start_link(map() | keyword() | Config.t(), keyword()) ::
+          {:ok, pid()} | {:error, Error.t()}
+  def start_link(config, opts \\ []) do
+    config = Config.new(config)
+
+    case Keyword.get(opts, :connect, :sync) do
+      :sync -> start_connected(config)
+      :async -> GenServer.start_link(__MODULE__, {config, :async})
+    end
+  end
+
+  # Connect in the caller, then hand the socket to the new process. This lets
+  # start_link return {:error, reason} without the linked caller receiving
+  # an exit signal.
+  defp start_connected(config) do
+    with {:ok, socket} <- Transport.connect(config, @connection_event) do
+      {:ok, pid} = GenServer.start_link(__MODULE__, {config, :handoff})
+
+      case Transport.controlling_process(socket, pid) do
+        :ok ->
+          :ok = GenServer.call(pid, {:handoff, socket})
+          {:ok, pid}
+
+        {:error, reason} ->
+          _ = Protocol.close_socket(socket)
+          GenServer.stop(pid)
+          {:error, Transport.socket_error(reason)}
+      end
+    end
   end
 
   @doc """
   Executes a command on the router.
 
-  Returns `{:ok, result}` or `{:error, reason}`.
+  Returns `{:ok, result}` or `{:error, %RouterosApi.Error{}}`.
+
+  ## Options
+
+  - `:timeout` - Overrides the configured `:command_timeout` for this call
 
   ## Examples
 
       {:ok, interfaces} = RouterosApi.Connection.command(conn, ["/interface/print"])
   """
-  @spec command(GenServer.server(), [String.t()]) :: {:ok, term()} | {:error, term()}
-  def command(server, words) when is_list(words) do
-    GenServer.call(server, {:command, words}, :infinity)
+  @spec command(GenServer.server(), [String.t()], keyword()) ::
+          {:ok, [map()]} | {:error, Error.t()}
+  def command(server, words, opts \\ []) when is_list(words) do
+    # The server enforces its own connect and command deadlines and always
+    # replies, so the call itself does not time out.
+    GenServer.call(server, {:command, words, Keyword.get(opts, :timeout)}, :infinity)
+  catch
+    :exit, {reason, {GenServer, :call, _}} when reason in [:noproc, :normal, :shutdown] ->
+      {:error, Error.new(:closed, "Connection process is not running", %{reason: reason})}
+
+    :exit, {{:shutdown, _} = reason, {GenServer, :call, _}} ->
+      {:error, Error.new(:closed, "Connection process is not running", %{reason: reason})}
   end
 
   @doc """
-  Stops the connection.
+  Stops the connection. Returns `:ok` if it is already stopped.
   """
   @spec stop(GenServer.server()) :: :ok
   def stop(server) do
     GenServer.stop(server, :normal)
+  catch
+    :exit, :noproc -> :ok
+    :exit, {:noproc, _} -> :ok
   end
 
   ## Server Callbacks
 
   @impl true
-  def init(config) do
-    # Parse and validate configuration
-    state = parse_config(config)
+  def init({config, :handoff}) do
+    {:ok, %__MODULE__{config: config}}
+  end
 
-    # Emit connection start event
-    start_time = System.monotonic_time()
+  def init({config, :async}) do
+    {:ok, %__MODULE__{config: config}, {:continue, :connect}}
+  end
 
-    metadata = %{
-      host: state.host,
-      port: state.port,
-      ssl: state.ssl
-    }
-
-    :telemetry.execute(
-      [:routeros_api, :connection, :start],
-      %{system_time: System.system_time()},
-      metadata
-    )
-
-    # Connect and authenticate
-    case connect_and_auth(state) do
-      {:ok, socket} ->
-        duration = System.monotonic_time() - start_time
-
-        :telemetry.execute(
-          [:routeros_api, :connection, :stop],
-          %{duration: duration},
-          metadata
-        )
-
-        {:ok, %{state | socket: socket}}
-
-      {:error, reason} ->
-        duration = System.monotonic_time() - start_time
-
-        :telemetry.execute(
-          [:routeros_api, :connection, :exception],
-          %{duration: duration},
-          Map.put(metadata, :reason, reason)
-        )
-
-        {:stop, reason}
+  @impl true
+  def handle_continue(:connect, state) do
+    case Transport.connect(state.config, @connection_event) do
+      {:ok, socket} -> {:noreply, %{state | socket: socket}}
+      {:error, _error} -> {:noreply, state}
     end
   end
 
   @impl true
-  def handle_call({:command, words}, _from, state) do
+  def handle_call({:handoff, socket}, _from, state) do
+    {:reply, :ok, %{state | socket: socket}}
+  end
+
+  def handle_call({:command, words, timeout}, _from, state) do
+    timeout = timeout || state.config.command_timeout
     start_time = System.monotonic_time()
 
     metadata = %{
       command: List.first(words),
-      host: state.host,
-      port: state.port
+      host: state.config.host,
+      port: state.config.port
     }
 
     :telemetry.execute(
@@ -162,135 +183,78 @@ defmodule RouterosApi.Connection do
       metadata
     )
 
-    case execute_command(state.socket, words) do
-      {:ok, result} ->
-        duration = System.monotonic_time() - start_time
+    {result, state} = run_command(words, timeout, state)
+    duration = System.monotonic_time() - start_time
 
+    case result do
+      {:ok, data} ->
         :telemetry.execute(
           [:routeros_api, :command, :stop],
-          %{duration: duration, result_count: length(result)},
+          %{duration: duration, result_count: length(data)},
           metadata
         )
 
-        {:reply, {:ok, result}, state}
-
-      {:error, reason} ->
-        duration = System.monotonic_time() - start_time
-
+      {:error, error} ->
         :telemetry.execute(
           [:routeros_api, :command, :exception],
           %{duration: duration},
-          Map.put(metadata, :reason, reason)
+          Map.put(metadata, :reason, error)
         )
-
-        {:reply, {:error, reason}, state}
     end
+
+    {:reply, result, state}
   end
 
   @impl true
   def terminate(_reason, state) do
-    _ = close_socket(state.socket, state.ssl)
+    _ = close(state)
     :ok
   end
 
   ## Private Functions
 
-  defp parse_config(config) do
-    host = Map.fetch!(config, :host)
-    username = Map.fetch!(config, :username)
-    password = Map.fetch!(config, :password)
-
-    port = Map.get(config, :port)
-    ssl = Map.get(config, :ssl)
-    ssl_opts = Map.get(config, :ssl_opts, [])
-    timeout = Map.get(config, :timeout, @default_timeout)
-
-    # Auto-detect SSL from port if not specified
-    {port, ssl} =
-      cond do
-        port && ssl != nil -> {port, ssl}
-        port == @default_tls_port -> {port, true}
-        port -> {port, false}
-        ssl == true -> {@default_tls_port, true}
-        true -> {@default_plain_port, false}
-      end
-
-    %__MODULE__{
-      host: host,
-      port: port,
-      username: username,
-      password: password,
-      ssl: ssl,
-      ssl_opts: ssl_opts,
-      timeout: timeout
-    }
-  end
-
-  defp connect_and_auth(state) do
-    with {:ok, socket} <- establish_connection(state),
-         :ok <- Auth.login(socket, state.username, state.password) do
-      {:ok, socket}
-    else
-      {:error, reason} ->
-        {:error, Error.new(:connection_failed, "Failed to connect: #{inspect(reason)}")}
+  defp run_command(words, timeout, state) do
+    case ensure_connected(state) do
+      {:ok, state} -> after_execute(execute(state.socket, words, timeout), state)
+      {:error, error, state} -> {{:error, error}, state}
     end
   end
 
-  defp establish_connection(%{ssl: true} = state) do
-    # TLS connection
-    host_charlist = String.to_charlist(state.host)
+  defp after_execute({:ok, _data} = result, state), do: {result, state}
+  # A trap leaves the connection usable.
+  defp after_execute({:error, %Error{type: :trap}} = result, state), do: {result, state}
+  # After !fatal the router closes the connection.
+  defp after_execute({:error, %Error{type: :fatal}} = result, state), do: {result, close(state)}
 
-    opts = [
-      :binary,
-      {:active, false}
-      | state.ssl_opts
-    ]
+  # Socket failure: the protocol stream is in an unknown state.
+  defp after_execute({:error, reason}, state),
+    do: {{:error, Transport.socket_error(reason)}, close(state)}
 
-    case :ssl.connect(host_charlist, state.port, opts, state.timeout) do
-      {:ok, socket} ->
-        {:ok, socket}
-
-      {:error, reason} ->
-        {:error, reason}
+  defp ensure_connected(%{socket: nil} = state) do
+    case Transport.connect(state.config, @connection_event) do
+      {:ok, socket} -> {:ok, %{state | socket: socket}}
+      {:error, error} -> {:error, error, state}
     end
   end
 
-  defp establish_connection(state) do
-    # Plain TCP connection
-    host_charlist = String.to_charlist(state.host)
-
-    opts = [
-      :binary,
-      {:active, false}
-    ]
-
-    case :gen_tcp.connect(host_charlist, state.port, opts, state.timeout) do
-      {:ok, socket} ->
-        {:ok, socket}
-
-      {:error, reason} ->
-        {:error, reason}
+  defp ensure_connected(state) do
+    case Protocol.check_idle(state.socket) do
+      :ok -> {:ok, state}
+      {:error, _stale} -> ensure_connected(close(state))
     end
   end
 
-  defp execute_command(socket, words) do
+  defp execute(socket, words, timeout) do
     with :ok <- Protocol.write_sentence(socket, words),
-         {:ok, sentences} <- Protocol.read_block(socket),
-         {:ok, data} <- Response.parse(sentences) do
-      {:ok, data}
-    else
-      {:error, reason} ->
-        {:error, reason}
+         {:ok, sentences} <- Protocol.read_block(socket, timeout) do
+      Response.parse(sentences)
     end
   end
 
-  defp close_socket(nil, _ssl), do: :ok
+  defp close(%{socket: nil} = state), do: state
 
-  defp close_socket(socket, true) do
-    :ssl.close(socket)
-  end
-
-  defp close_socket(socket, false) do
-    :gen_tcp.close(socket)
+  defp close(state) do
+    _ = Protocol.close_socket(state.socket)
+    %{state | socket: nil}
   end
 end

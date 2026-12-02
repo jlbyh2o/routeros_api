@@ -1,139 +1,145 @@
 defmodule RouterosApi.Auth do
   @moduledoc """
-  Authentication module for MikroTik RouterOS API.
-
-  Implements MD5 challenge-response authentication as required by RouterOS.
+  Authentication for the MikroTik RouterOS API.
 
   ## Authentication Flow
 
-  1. Send `/login` command
-  2. Receive response with salt (`=ret=<hex_salt>`)
-  3. Calculate MD5 hash: `md5(0x00 + password + hex_to_binary(salt))`
-  4. Send `/login` with username and hashed response
-  5. Expect `!done` response
+  1. Send `/login =name=<user> =password=<password>`
+  2. RouterOS 6.43 and later reply `!done` (success) or `!trap` (failure)
+  3. Older RouterOS versions ignore the password and reply
+     `!done =ret=<hex challenge>`. The client then sends
+     `/login =name=<user> =response=00<md5(0x00 + password + challenge)>`
+     and expects `!done`.
+
+  The password is sent in plain text in step 1, so use TLS (port 8729) on
+  untrusted networks.
 
   ## Example
 
-      {:ok, socket} = :gen_tcp.connect('192.168.88.1', 8728, [:binary, active: false])
+      {:ok, socket} = :gen_tcp.connect(~c"192.168.88.1", 8728, [:binary, active: false])
       :ok = RouterosApi.Auth.login(socket, "admin", "password")
   """
 
   alias RouterosApi.Protocol
 
+  @type login_error ::
+          {:auth_failed, String.t()} | :unknown_login_response | :invalid_challenge | term()
+
   @doc """
   Performs login authentication on the given socket.
 
-  Returns `:ok` on success or `{:error, reason}` on failure.
+  Handles both the RouterOS 6.43+ login and the older challenge-response
+  login. `timeout` bounds the whole exchange.
 
-  ## Parameters
-
-  - `socket` - The TCP or SSL socket
-  - `username` - RouterOS username
-  - `password` - RouterOS password
-
-  ## Examples
-
-      {:ok, socket} = :gen_tcp.connect('192.168.88.1', 8728, [:binary, active: false])
-      :ok = RouterosApi.Auth.login(socket, "admin", "password")
+  Returns `:ok` on success or `{:error, reason}` on failure, where a rejected
+  login is `{:error, {:auth_failed, message}}`.
   """
-  @spec login(:gen_tcp.socket() | :ssl.sslsocket(), String.t(), String.t()) ::
-          :ok | {:error, term()}
-  def login(socket, username, password) do
-    # RouterOS 6.43+ uses plain text authentication
-    # Try new method first (post-6.43)
-    case login_plain(socket, username, password) do
-      :ok ->
-        :ok
+  @spec login(Protocol.socket(), String.t(), String.t(), timeout()) ::
+          :ok | {:error, login_error()}
+  def login(socket, username, password, timeout \\ :infinity) do
+    deadline = Protocol.deadline(timeout)
 
-      {:error, _} ->
-        # Fall back to old MD5 method (pre-6.43)
-        login_md5(socket, username, password)
+    with {:ok, sentences} <- request(socket, plain_login(username, password), deadline) do
+      case login_result(sentences) do
+        {:challenge, challenge} ->
+          md5_response(socket, username, password, challenge, deadline)
+
+        result ->
+          result
+      end
     end
   end
 
   @doc """
   Login using plain text password (RouterOS 6.43+).
-  """
-  @spec login_plain(:gen_tcp.socket() | :ssl.sslsocket(), String.t(), String.t()) ::
-          :ok | {:error, term()}
-  def login_plain(socket, username, password) do
-    sentence = [
-      "/login",
-      "=name=#{username}",
-      "=password=#{password}"
-    ]
 
-    with :ok <- Protocol.write_sentence(socket, sentence),
-         {:ok, login_response} <- Protocol.read_block(socket),
-         :ok <- verify_login_success(login_response) do
-      :ok
-    else
-      {:error, reason} -> {:error, reason}
+  Returns `{:error, :challenge_required}` if the router asks for the legacy
+  challenge-response login instead.
+  """
+  @spec login_plain(Protocol.socket(), String.t(), String.t(), timeout()) ::
+          :ok | {:error, login_error() | :challenge_required}
+  def login_plain(socket, username, password, timeout \\ :infinity) do
+    with {:ok, sentences} <-
+           request(socket, plain_login(username, password), Protocol.deadline(timeout)) do
+      case login_result(sentences) do
+        {:challenge, _} -> {:error, :challenge_required}
+        result -> result
+      end
     end
   end
 
   @doc """
-  Login using MD5 challenge-response (RouterOS pre-6.43).
+  Login using MD5 challenge-response (RouterOS before 6.43).
   """
-  @spec login_md5(:gen_tcp.socket() | :ssl.sslsocket(), String.t(), String.t()) ::
-          :ok | {:error, term()}
-  def login_md5(socket, username, password) do
-    # Step 1: Send /login command
-    with :ok <- Protocol.write_sentence(socket, ["/login"]),
-         # Step 2: Read response to get salt
-         {:ok, sentences} <- Protocol.read_block(socket),
-         {:ok, salt} <- extract_salt(sentences),
-         # Step 3: Calculate hash
-         hash <- calculate_hash(password, salt),
-         # Step 4: Send login with credentials
-         :ok <- send_login_credentials(socket, username, hash),
-         # Step 5: Read and verify login response
-         {:ok, login_response} <- Protocol.read_block(socket),
-         :ok <- verify_login_success(login_response) do
-      :ok
-    else
-      {:error, reason} -> {:error, reason}
+  @spec login_md5(Protocol.socket(), String.t(), String.t(), timeout()) ::
+          :ok | {:error, login_error()}
+  def login_md5(socket, username, password, timeout \\ :infinity) do
+    deadline = Protocol.deadline(timeout)
+
+    with {:ok, sentences} <- request(socket, ["/login"], deadline),
+         {:ok, challenge} <- extract_salt(sentences) do
+      md5_response(socket, username, password, challenge, deadline)
     end
   end
 
-  # Verifies that the login was successful.
-  # Checks for !done (success) or !trap (failure).
-  @spec verify_login_success([[binary()]]) ::
-          :ok | {:error, :unknown_login_response | {:auth_failed, binary()}}
-  defp verify_login_success(sentences) do
-    # Check if any sentence has !done
-    has_done =
-      Enum.any?(sentences, fn sentence ->
-        Enum.member?(sentence, "!done")
-      end)
+  defp md5_response(socket, username, password, challenge, deadline) do
+    with {:ok, hash} <- safe_hash(password, challenge),
+         {:ok, sentences} <-
+           request(socket, ["/login", "=name=#{username}", "=response=00#{hash}"], deadline) do
+      case login_result(sentences) do
+        {:challenge, _} -> {:error, :unknown_login_response}
+        result -> result
+      end
+    end
+  end
 
-    # Check if any sentence has !trap
-    has_trap =
-      Enum.any?(sentences, fn sentence ->
-        Enum.member?(sentence, "!trap")
-      end)
+  defp plain_login(username, password) do
+    ["/login", "=name=#{username}", "=password=#{password}"]
+  end
+
+  defp request(socket, sentence, deadline) do
+    with :ok <- Protocol.write_sentence(socket, sentence) do
+      Protocol.read_block(socket, Protocol.remaining(deadline))
+    end
+  end
+
+  # Interprets a login reply block.
+  defp login_result(sentences) do
+    final = List.last(sentences) || []
 
     cond do
-      has_done ->
-        :ok
+      trap = Enum.find(sentences, &("!trap" in &1)) ->
+        {:error, {:auth_failed, message(trap, "Authentication failed")}}
 
-      has_trap ->
-        # Extract error message
-        message =
-          sentences
-          |> Enum.flat_map(& &1)
-          |> Enum.find_value(fn word ->
-            case String.split(word, "=", parts: 3) do
-              ["", "message", msg] -> msg
-              _ -> nil
-            end
-          end) || "Authentication failed"
+      "!fatal" in final ->
+        {:error, {:auth_failed, message(final, "Authentication failed")}}
 
-        {:error, {:auth_failed, message}}
+      "!done" in final ->
+        case Enum.find_value(final, &ret_value/1) do
+          nil -> :ok
+          challenge -> {:challenge, challenge}
+        end
 
       true ->
         {:error, :unknown_login_response}
     end
+  end
+
+  defp ret_value("=ret=" <> value), do: value
+  defp ret_value(_), do: nil
+
+  # `!trap` carries `=message=...`; `!fatal` carries the reason as a bare word.
+  defp message(sentence, default) do
+    Enum.find_value(sentence, fn
+      "=message=" <> msg -> msg
+      _ -> nil
+    end) || Enum.find(sentence, default, &(not String.starts_with?(&1, ["!", "="])))
+  end
+
+  defp safe_hash(password, challenge) do
+    {:ok, calculate_hash(password, challenge)}
+  rescue
+    ArgumentError -> {:error, :invalid_challenge}
   end
 
   @doc """
@@ -143,34 +149,9 @@ defmodule RouterosApi.Auth do
   """
   @spec extract_salt([[String.t()]]) :: {:ok, String.t()} | {:error, term()}
   def extract_salt(sentences) do
-    # Find the sentence with !done status
-    done_sentence =
-      Enum.find(sentences, fn sentence ->
-        Enum.any?(sentence, &(&1 == "!done"))
-      end)
-
-    case done_sentence do
-      nil ->
-        {:error, :no_done_response}
-
-      sentence ->
-        # Find the =ret= attribute
-        ret_attr =
-          Enum.find(sentence, fn word ->
-            String.starts_with?(word, "=ret=")
-          end)
-
-        case ret_attr do
-          "=ret=" <> salt ->
-            {:ok, salt}
-
-          nil ->
-            # No salt means new RouterOS version or already authenticated
-            {:ok, ""}
-
-          _ ->
-            {:error, :invalid_salt_format}
-        end
+    case Enum.find(sentences, &("!done" in &1)) do
+      nil -> {:error, :no_done_response}
+      sentence -> {:ok, Enum.find_value(sentence, "", &ret_value/1)}
     end
   end
 
@@ -178,65 +159,24 @@ defmodule RouterosApi.Auth do
   Calculates the MD5 hash for authentication.
 
   The hash is calculated as: `md5(0x00 + password + hex_to_binary(salt))`
-  and returned as a hex string.
+  and returned as a lowercase hex string. Raises `ArgumentError` if `salt` is
+  not valid hex.
   """
   @spec calculate_hash(String.t(), String.t()) :: String.t()
   def calculate_hash(password, salt) do
-    # Convert hex salt to binary
-    salt_binary = hex_to_binary(salt)
+    salt_binary = Base.decode16!(salt, case: :mixed)
 
-    # Concatenate: 0x00 + password + salt_binary
-    data = <<0>> <> password <> salt_binary
-
-    # Calculate MD5 hash
-    hash = :crypto.hash(:md5, data)
-
-    # Convert to hex string
-    binary_to_hex(hash)
+    :md5
+    |> :crypto.hash(<<0>> <> password <> salt_binary)
+    |> Base.encode16(case: :lower)
   end
 
   @doc """
   Sends the login credentials to the router.
   """
-  @spec send_login_credentials(:gen_tcp.socket() | :ssl.sslsocket(), String.t(), String.t()) ::
+  @spec send_login_credentials(Protocol.socket(), String.t(), String.t()) ::
           :ok | {:error, term()}
   def send_login_credentials(socket, username, hash) do
-    sentence = [
-      "/login",
-      "=name=#{username}",
-      "=response=00#{hash}"
-    ]
-
-    Protocol.write_sentence(socket, sentence)
-  end
-
-  # Converts a hex string to binary
-  @spec hex_to_binary(String.t()) :: binary()
-  defp hex_to_binary(""), do: <<>>
-
-  defp hex_to_binary(hex_string) do
-    # Split into pairs of characters
-    hex_string
-    |> String.graphemes()
-    |> Enum.chunk_every(2)
-    |> Enum.map(fn pair ->
-      pair
-      |> Enum.join()
-      |> String.to_integer(16)
-    end)
-    |> :binary.list_to_bin()
-  end
-
-  # Converts binary to hex string
-  @spec binary_to_hex(binary()) :: String.t()
-  defp binary_to_hex(binary) do
-    binary
-    |> :binary.bin_to_list()
-    |> Enum.map_join(fn byte ->
-      byte
-      |> Integer.to_string(16)
-      |> String.pad_leading(2, "0")
-      |> String.downcase()
-    end)
+    Protocol.write_sentence(socket, ["/login", "=name=#{username}", "=response=00#{hash}"])
   end
 end

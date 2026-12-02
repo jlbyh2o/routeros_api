@@ -33,7 +33,7 @@ defmodule RouterosApi.HelpersTest do
     test "list_interfaces/1 returns all interfaces", %{conn: conn} do
       {:ok, interfaces} = Helpers.list_interfaces(conn)
       assert is_list(interfaces)
-      assert length(interfaces) > 0
+      assert interfaces != []
 
       # Check structure
       first = List.first(interfaces)
@@ -119,7 +119,7 @@ defmodule RouterosApi.HelpersTest do
       # Test helpers with pool
       {:ok, interfaces} = Helpers.list_interfaces(:helper_test_pool)
       assert is_list(interfaces)
-      assert length(interfaces) > 0
+      assert interfaces != []
 
       {:ok, identity} = Helpers.get_identity(:helper_test_pool)
       assert Map.has_key?(identity, "name")

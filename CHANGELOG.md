@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+This release fixes several bugs that affect long-running production use.
+Upgrading is strongly recommended.
+
+### Fixed
+- **Replies were out of sync after any RouterOS error.** RouterOS follows a
+  `!trap` with more sentences and a final `!done`, but only the first `!trap`
+  was read. The next two commands on that connection received the leftover
+  replies: an error, then `{:ok, []}`. Every reply is now read to its `!done`.
+- **Dropped connections never recovered.** After a socket error (router reboot,
+  network drop) the connection process kept the dead socket, and every later
+  command failed with `:closed`. Pooled connections stayed broken until the
+  application restarted. The socket is now closed after a failure and the next
+  command reconnects. Before sending, the connection also checks whether the
+  router has closed the idle socket and reconnects first.
+- **Commands could hang forever.** Reads had no timeout, so a router that
+  stopped answering blocked the caller (and held a pool connection) forever.
+  Commands now have a deadline (`:command_timeout`, default 30 s) and login is
+  bounded by `:timeout`.
+- **A pool crashed when the router was unreachable at startup**, which could take
+  down the application's supervision tree. Pool connections now connect in the
+  background and reconnect on demand.
+- **`RouterosApi.connect/1` killed the caller on failure** instead of returning
+  `{:error, reason}`, because the failing process was linked to it.
+- **Pre-6.43 login reported success without logging in.** The router's challenge
+  reply was mistaken for success. The challenge-response login is now completed,
+  and a rejected password no longer falls through to a second login attempt.
+- **Streaming: the next stream could end immediately after a cancel.** Reply
+  tags were parsed with the wrong prefix (`=.tag=` instead of `.tag=`), so tag
+  filtering never matched. A `/cancel` reply could end the following stream.
+  Tags are now matched correctly and the `/cancel` command is tagged.
+- `command!/2` raised `UndefinedFunctionError` for socket errors.
+- `!fatal` errors now carry the router's reason (e.g. "not logged in") instead
+  of "Unknown error".
+- Lengths of 2^28 bytes and more (5-byte prefix) are now encoded and decoded.
+- Compiles without warnings on Elixir 1.19 and 1.20.
+
+### Changed
+- All errors returned by `command/2,3` and `connect/1` are `RouterosApi.Error`
+  structs. Socket failures are `:timeout` or `:closed`, rejected credentials
+  are `:auth_failed` (previously wrapped in `:connection_failed`), and
+  connection failures keep the underlying reason in `details.reason`.
+  `:trap` errors include the RouterOS `:category` in `details` when present.
+- `RouterosApi.StreamConnection.cancel_stream/2` (and `RouterosApi.Stream.cancel/2`) now waits for the
+  router to confirm the cancellation, and a cancelled stream no longer sends
+  `{:stream_error, ref, %Error{message: "interrupted"}}`.
+- A stream is cancelled when the process that started it exits.
+- Stream connections stay in active mode, so a dropped connection is noticed
+  while idle.
+- `RouterosApi.Stream.monitor/3` honors the `:timeout` option (idle timeout).
+- `RouterosApi.disconnect/1` and `RouterosApi.Stream.disconnect/1` return `:ok` for an already stopped
+  connection.
+- Sentences are written with a single socket write.
+- TCP and TLS sockets are told apart with `is_port/1` instead of matching the
+  internal `:sslsocket` record, whose shape varies between OTP releases.
+- Requires Elixir 1.15 or later.
+- Updated `nimble_pool` to 1.2 and `telemetry` to 1.4.
+
+### Added
+- `:command_timeout` option, and a per-call `:timeout` option for `command/3`.
+- `:pool_timeout` option for pooled commands; a busy pool returns a `:timeout`
+  error instead of exiting the caller.
+- `RouterosApi.Config`, which hides the password from `inspect/2`, logs, and
+  crash reports.
+- `RouterosApi.Connection.start_link/2` with `connect: :async`.
+
 ## [0.3.0] - 2025-12-09
 
 ### Added
@@ -37,7 +104,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `sentence_type/1` helper function
 
 ### Changed
-- Made `Protocol.socket_send/2` and `Protocol.socket_recv/2` public
+- Made `RouterosApi.Protocol.socket_send/2` and `RouterosApi.Protocol.socket_recv/3` public
 - Updated documentation with streaming examples
 - **Fixed**: Stream messages now sent to consuming process, not the process that called `monitor/3`
   - Streams can now be safely passed between processes or consumed in Tasks
@@ -117,6 +184,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Boolean type coercion
 - Comprehensive documentation
 
+[Unreleased]: https://github.com/jlbyh2o/routeros_api/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jlbyh2o/routeros_api/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jlbyh2o/routeros_api/releases/tag/v0.1.0
